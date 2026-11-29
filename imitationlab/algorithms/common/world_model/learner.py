@@ -75,6 +75,7 @@ from imitationlab.algorithms.common.world_model.speed_options import (
 )
 from imitationlab.algorithms.common.world_model.task import (
     WorldModelTask,
+    euler_transition,
     load_task,
 )
 from imitationlab.runners.algorithm_runtime import (
@@ -97,6 +98,7 @@ RESUME_MATCH: dict[str, Any] = {
     "wm_opt": "adam",
     "actor_residual": False,
     "wm_structured": False,
+    "ode_substeps": 1,
 }
 """``wm`` fields a resumed run must share with its checkpoint, with the value a
 checkpoint from before the field implies: they set which optimizers and which
@@ -772,13 +774,25 @@ class WorldModelLearner(
         norm = self.dynamics.inc_norm if self._structured else self.dynamics.out_norm
         return torch.maximum(norm.std(), self.task.increment_floor)
 
+    def _predict_state(self, state: Tensor, action: Tensor, ctx: Tensor) -> Tensor:
+        wm = self.config.wm
+        if wm.ode_substeps > 1:
+            return euler_transition(
+                self.task,
+                self.dynamics,
+                state,
+                action,
+                ctx,
+                wm.ode_substeps,
+                bf16=wm.bf16,
+            )
+        out = self.dynamics(self.task.wm_input(state, action, ctx), bf16=wm.bf16)
+        return self._next_state(state, out)
+
     def _wm_step(
         self, state: Tensor, action: Tensor, ctx: Tensor, target: Tensor
     ) -> tuple[Tensor, Tensor]:
-        inc = self.dynamics(
-            self.task.wm_input(state, action, ctx), bf16=self.config.wm.bf16
-        )
-        nxt = self._next_state(state, inc)
+        nxt = self._predict_state(state, action, ctx)
         return nxt, self.task.state_error(nxt, target)
 
     def _wm_step_fn(self):
