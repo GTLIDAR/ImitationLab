@@ -42,7 +42,8 @@ parser.add_argument("--task", default="imitation-g1-v1")
 parser.add_argument("--checkpoint", required=True)
 parser.add_argument(
     "--compare-checkpoint",
-    help="Score another MLP dynamics checkpoint on the exact same collected transitions.",
+    action="append",
+    help="Score another MLP dynamics checkpoint on the same transitions. Repeat to compare several.",
 )
 parser.add_argument("--num-envs", type=int, default=1024)
 parser.add_argument("--steps", type=int, default=400)
@@ -51,6 +52,12 @@ parser.add_argument("--action-noise-std", type=float, default=None)
 parser.add_argument("--ks", default="1,8,32")
 parser.add_argument("--seed", type=int, default=7)
 parser.add_argument("--output-json", default=None)
+parser.add_argument(
+    "--flow-samples",
+    type=int,
+    default=32,
+    help="Independent trajectories per start for a flow checkpoint (at least two).",
+)
 parser.add_argument(
     "--goal-encoder",
     default=None,
@@ -64,6 +71,8 @@ def main() -> int:
     from isaaclab_tasks.utils import setup_preset_cli
 
     args, hydra_args = setup_preset_cli(parser, sys.argv[1:])
+    if args.flow_samples < 2:
+        parser.error("--flow-samples must be at least two")
     args.headless = True
     sys.argv = [sys.argv[0], *hydra_args]
     import gymnasium as gym
@@ -82,6 +91,8 @@ def main() -> int:
             quat_wxyz_to_matrix,
         )
         from imitationlab.envs.isaaclab.task_model.g1_task import unpack
+        from imitationlab.evaluation.world_model.particles import mean_state, dispersion
+        from imitationlab.algorithms.common.world_model.flow import FlowDynamics
         from imitationlab.algorithms.common.world_model.learner import WMPolicy
         from imitationlab.algorithms.common.world_model.config import WMBPTTConfig
         from imitationlab.algorithms.common.world_model.networks import (
@@ -192,12 +203,13 @@ def main() -> int:
                     )
                 ode_substeps = int(cfg.get("ode_substeps", 1))
                 structured = bool(cfg.get("wm_structured", False))
-                dyn = DynamicsModel(
-                    task.wm_input_dim,
-                    task.increment_dim,
-                    cfg["wm_hidden"],
-                    structured=structured,
-                ).to(dev)
+                flow_mode = cfg.get("flow_mode", "off")
+                samples = args.flow_samples if flow_mode != "off" else 1
+                dims = (task.wm_input_dim, task.increment_dim, cfg["wm_hidden"])
+                if flow_mode != "off":
+                    dyn = FlowDynamics(*dims, residual=flow_mode == "residual").to(dev)
+                else:
+                    dyn = DynamicsModel(*dims, structured=structured).to(dev)
                 dyn.load_state_dict(weights["dynamics_state_dict"])
                 if structured:
                     task.bind_structured()
@@ -215,6 +227,9 @@ def main() -> int:
                     "action_noise_std": noise,
                     "task_model": task_model,
                     "wm_structured": structured,
+                    "flow_mode": flow_mode,
+                    "model_samples": samples,
+                    "model_parameters": sum(p.numel() for p in dyn.parameters()),
                     "ode_substeps": ode_substeps,
                     "actor_residual": residual,
                     "model": {},
@@ -224,12 +239,18 @@ def main() -> int:
                 acc = {
                     name: {k: [] for k in ks} for name in ("model", "mean_increment")
                 }
-                for chunk in torch.split(torch.arange(len(tau), device=dev), 8192):
+                spread = {k: [] for k in ks}
+                for chunk in torch.split(
+                    torch.arange(len(tau), device=dev), max(1, 8192 // samples)
+                ):
                     win = rp.window(tau[chunk], envs[chunk], K + 1)
                     mask = torch.cumprod(win["valid"].float(), 1)
                     ctx = win["context"][:, 0]
                     for name in ("model", "mean_increment"):
                         s = win["state"][:, 0]
+                        sampled = samples > 1 and name == "model"
+                        if sampled:
+                            s = s[:, None, :].expand(-1, samples, -1)
                         for j in range(K):
                             if name == "model" and ode_substeps > 1:
                                 s = euler_transition(
@@ -243,8 +264,17 @@ def main() -> int:
                                 )
                             else:
                                 if name == "model":
+                                    action = win["action"][:, j]
+                                    context = ctx
+                                    if sampled:
+                                        action = action[:, None, :].expand(
+                                            -1, samples, -1
+                                        )
+                                        context = ctx[:, None, :].expand(
+                                            -1, samples, -1
+                                        )
                                     inc = dyn(
-                                        task.wm_input(s, win["action"][:, j], ctx),
+                                        task.wm_input(s, action, context),
                                         bf16=bool(cfg.get("bf16", True)),
                                     )
                                 else:
@@ -258,6 +288,10 @@ def main() -> int:
                                 continue
                             true = win["state"][m, k]
                             pred = s[m]
+                            if sampled:
+                                draws = pred
+                                pred = mean_state(draws)
+                                spread[k].append(dispersion(draws, pred, true))
                             e = task.state_error(pred, true)
                             tp = unpack(true)
                             pp = unpack(pred)
@@ -315,16 +349,31 @@ def main() -> int:
                             }
                         )
                         out[name][f"k{k}"]["windows"] = int(vals.shape[0])
+                if samples > 1:
+                    out["dispersion"] = {}
+                    for k, batches in spread.items():
+                        if batches:
+                            pv, pe, pc, jv, je, jc = torch.cat(batches).mean(0).tolist()
+                            out["dispersion"][f"k{k}"] = {
+                                "root_rms_spread_mm": math.sqrt(pv) * 1000,
+                                "root_rmse_mm": math.sqrt(pe) * 1000,
+                                "root_90pct_coverage": pc,
+                                "joint_rms_spread_deg": math.degrees(math.sqrt(jv)),
+                                "joint_rmse_deg": math.degrees(math.sqrt(je)),
+                                "joint_90pct_coverage": jc,
+                            }
                 return out
 
             out = score(args.checkpoint, ck)
             if args.compare_checkpoint:
-                out["comparison"] = score(
-                    args.compare_checkpoint,
-                    torch.load(
-                        args.compare_checkpoint, map_location=dev, weights_only=False
-                    ),
-                )
+                comparisons = [
+                    score(path, torch.load(path, map_location=dev, weights_only=False))
+                    for path in args.compare_checkpoint
+                ]
+                if len(comparisons) == 1:
+                    out["comparison"] = comparisons[0]
+                else:
+                    out["comparisons"] = comparisons
         print(json.dumps(out, indent=1))
         if args.output_json:
             with open(args.output_json, "w") as fh:

@@ -46,6 +46,7 @@ from imitationlab.algorithms.common.world_model.config import (
     validate_residual,
 )
 from imitationlab.algorithms.diffsr.training import build_dynamics, dynamics_loss
+from imitationlab.algorithms.common.world_model.flow import FlowDynamics
 from imitationlab.algorithms.common.world_model.muon import MuonAdam
 from imitationlab.algorithms.common.world_model.networks import (
     Critic,
@@ -99,6 +100,7 @@ RESUME_MATCH: dict[str, Any] = {
     "actor_residual": False,
     "wm_structured": False,
     "ode_substeps": 1,
+    "flow_mode": "off",
 }
 """``wm`` fields a resumed run must share with its checkpoint, with the value a
 checkpoint from before the field implies: they set which optimizers and which
@@ -400,6 +402,13 @@ class WorldModelLearner(
 
     def _construct_dynamics(self) -> nn.Module:
         wm, t = self.config.wm, self.task
+        if wm.flow_mode != "off":
+            return FlowDynamics(
+                t.wm_input_dim,
+                t.increment_dim,
+                wm.wm_hidden,
+                residual=wm.flow_mode == "residual",
+            )
         if wm.dynamics_model == "mlp":
             return DynamicsModel(
                 t.wm_input_dim,
@@ -446,6 +455,11 @@ class WorldModelLearner(
     def _construct_loss_module(self) -> nn.Module:
         return nn.ModuleDict({"dynamics": self.dynamics, "critic": self.critic})
 
+    def _wm_muon_mlps(self):
+        if self.config.wm.flow_mode == "residual":
+            return [self.dynamics.base, self.dynamics.net]
+        return [self.dynamics.net]
+
     def _configure_optimizers(self):  # type: ignore[override]
         wm = self.config.wm
         if wm.update_graphs:
@@ -455,7 +469,7 @@ class WorldModelLearner(
         if wm.wm_opt == "muon":
             self.wm_optim = MuonAdam(
                 self.dynamics,
-                [self.dynamics.net],
+                self._wm_muon_mlps(),
                 lr=wm.wm_lr,
                 betas=(0.9, 0.999),
                 **adam_kw,
@@ -498,7 +512,7 @@ class WorldModelLearner(
         if wm.wm_opt == "muon":
             self.wm_optim = MuonAdam(
                 self.dynamics,
-                [self.dynamics.net],
+                self._wm_muon_mlps(),
                 lr=wm.wm_lr,
                 betas=(0.9, 0.999),
                 capturable=True,
@@ -790,9 +804,23 @@ class WorldModelLearner(
         return self._next_state(state, out)
 
     def _wm_step(
-        self, state: Tensor, action: Tensor, ctx: Tensor, target: Tensor
+        self,
+        state: Tensor,
+        action: Tensor,
+        ctx: Tensor,
+        target: Tensor,
+        base_only: bool = False,
     ) -> tuple[Tensor, Tensor]:
-        nxt = self._predict_state(state, action, ctx)
+        if self.config.wm.flow_mode == "residual":
+            out = self.dynamics(
+                self.task.wm_input(state, action, ctx),
+                bf16=self.config.wm.bf16,
+                detach_base=True,
+                base_only=base_only,
+            )
+            nxt = self._next_state(state, out)
+        else:
+            nxt = self._predict_state(state, action, ctx)
         return nxt, self.task.state_error(nxt, target)
 
     def _wm_step_fn(self):
@@ -807,7 +835,7 @@ class WorldModelLearner(
         return fn
 
     def _wm_rollout(
-        self, win: dict[str, Tensor], k: int, *, grad: bool
+        self, win: dict[str, Tensor], k: int, *, grad: bool, base_only: bool = False
     ) -> tuple[Tensor, Tensor]:
         """Open-loop rollout on logged actions; per-step errors (B, k, D) and
         the window mask (B, k) (``rollout_mask``)."""
@@ -820,7 +848,9 @@ class WorldModelLearner(
         errs = []
         step = self._wm_step_fn() if grad else self._wm_step
         for j in range(k):
-            state, err = step(state, win["action"][:, j], ctx, win["next_state"][:, j])
+            state, err = step(
+                state, win["action"][:, j], ctx, win["next_state"][:, j], base_only
+            )
             errs.append(err)
             if not grad:
                 state = state.detach()
@@ -844,6 +874,25 @@ class WorldModelLearner(
             errs, mask = self._wm_rollout(win, k, grad=True)
             per = (errs / scale).square().mean(-1)  # (B, k)
             loss = (per * mask).sum() / mask[:, 0].sum().clamp_min(1.0)
+            if wm.flow_mode != "off":
+                metrics["wm/flow_rollout_loss"].append(loss.detach())
+                states = win["state"][:, :k]
+                inputs = self.task.wm_input(
+                    states, win["action"][:, :k], win["context"][:, :k]
+                )
+                targets = self.task.structured_targets(states, win["next_state"][:, :k])
+                matching = self.dynamics.matching_loss(
+                    inputs, targets, mask, bf16=wm.bf16
+                )
+                metrics["wm/flow_matching_loss"].append(matching.detach())
+                loss = loss + matching
+                if wm.flow_mode == "residual":
+                    base_err, _ = self._wm_rollout(win, k, grad=True, base_only=True)
+                    base_loss = (
+                        (base_err / scale).square().mean(-1) * mask
+                    ).sum() / mask[:, 0].sum().clamp_min(1.0)
+                    metrics["wm/base_rollout_loss"].append(base_loss.detach())
+                    loss = loss + base_loss
             if wm.dynamics_model == "diffsr":
                 loss = dynamics_loss(
                     loss, win, k, self.dynamics, self.task, wm, metrics
@@ -1402,7 +1451,7 @@ class WorldModelLearner(
                         iteration=self._iteration,
                     )
                     self.log.info(
-                        "it=%d frames=%d t=%.0fs wm=%.4f k8_root=%.1fmm k8_joint=%.2fdeg obj=%.3f alive_H=%.3f env_r=%.4f it_s=%.3f",
+                        "it=%d frames=%d t=%.0fs wm=%.4f k8_root=%.1fmm k8_joint=%.2fdeg obj=%.3f alive_H=%.3f env_r=%.4f ep_return=%.4f ep_length=%.1f it_s=%.3f",
                         self._iteration,
                         self._frames_processed,
                         self.train_elapsed_seconds(),
@@ -1412,6 +1461,8 @@ class WorldModelLearner(
                         flushed.get("actor/objective", float("nan")),
                         flushed.get("imagine/alive_H", float("nan")),
                         flushed.get("env/env_reward", float("nan")),
+                        flushed.get("episode/return", float("nan")),
+                        flushed.get("episode/length", float("nan")),
                         flushed.get("perf/iteration_s", float("nan")),
                     )
                     if "real/pelvis_dev_mm" in flushed:
