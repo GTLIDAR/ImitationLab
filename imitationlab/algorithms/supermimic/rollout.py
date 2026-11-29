@@ -78,8 +78,7 @@ class ImaginedRollouts:
         action = mu + eps
         if detach_action:
             action = action.detach()
-        inc = self.dynamics(t.wm_input(state, action, ctx), bf16=wm.bf16)
-        nxt = self._next_state(state, inc)
+        nxt = self._predict_state(state, action, ctx)
         r, d = t.reward_and_termination(nxt, action, prev_action, ctx, rank, frame)
         new_prop = task_proprio(
             t, nxt, action, ctx, rank, frame + 1, getattr(t, "sensor_noise", True)

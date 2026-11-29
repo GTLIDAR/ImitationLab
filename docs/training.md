@@ -64,6 +64,49 @@ command encoder.
 See [setup](setup.md#official-supermimic) for the optional official mjlab
 runner.
 
+### Action-conditioned neural ODE experiment on G1
+
+The unstructured SuperMimic network can serve as a tangent vector field for
+the physical G1 state. Set `agent.wm.ode_substeps=2` to evaluate the same
+network twice during one 20 ms control interval. Each Euler substep advances
+the pose and velocities in their local frames, rebuilds features from the new
+state, and uses the same action and simulator context. Gradients pass through
+both evaluations in the model fit and the imagined actor update. The network
+predicts rates in units of one control period. Its input and output
+normalizers still fit real, full-period transitions.
+
+For a paired comparison, train two fresh models on the same packed G1 bank:
+
+```bash
+for n in 1 2; do
+  pixi run -e isaaclab imitationlab train --policy supermimic --interface explicit \
+    --data "$BANK" --seed 42 --max-iterations 100 \
+    agent.wm.wm_structured=false agent.wm.ode_substeps="$n"
+done
+```
+
+The one-substep run is the original unstructured increment MLP. Compare it
+with two substeps to isolate repeated field evaluation. The default structured
+SuperMimic and `--policy diffsr` are additional baselines. Compare multi-step
+prediction error and tracking success at matched simulator frames, and record
+wall time because the two-substep model evaluates the network twice per action.
+
+In a small RTX 4080 pilot on `lafan1@3d3066c39f5b`, both explicit SuperMimic
+runs used seed 42, 64 environments, 16,384 frames, and a three-layer MLP
+of width 256. The actor horizon was 8 and the model fit used four-step windows.
+The evaluator collected a fresh rollout with the one-substep policy at seed 7.
+Across the same 1,905 valid eight-step windows, pelvis position error was
+75.64 mm with one substep and 69.14 mm with two. Mean absolute joint error was
+6.28° and 5.96°, respectively. Training took 21.62 s and 27.42 s, excluding
+startup. These are early prediction errors from one seed on the training bank.
+Tracking success and generalization to new motions remain unmeasured.
+
+To score two MLP dynamics checkpoints on identical actions, pass
+`--checkpoint BASE --compare-checkpoint CANDIDATE` to
+`python -m imitationlab.evaluation.world_model.kstep` with the same environment
+and packed bank overrides used for collection. The first checkpoint supplies
+the policy for both models.
+
 ## Prepare motion data
 
 Training reads either a motion manifest or a packed reference bank. The

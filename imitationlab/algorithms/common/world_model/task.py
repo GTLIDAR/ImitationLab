@@ -126,6 +126,27 @@ class WorldModelTask(Protocol):
     # checkpoints store it and loading refuses a mismatch.
 
 
+def euler_transition(
+    task,
+    field,
+    state: Tensor,
+    action: Tensor,
+    context: Tensor,
+    substeps: int,
+    *,
+    bf16: bool,
+) -> Tensor:
+    """Advance one control period, evaluating the same local tangent field at each state.
+
+    Time is in control periods. The network output therefore has the same scale
+    as the full-period increments used to fit its normalizer.
+    """
+    for _ in range(substeps):
+        velocity = field(task.wm_input(state, action, context), bf16=bf16)
+        state = task.integrate(state, velocity / substeps)
+    return state
+
+
 def load_task(
     spec: str, env: Any, device: torch.device, **kwargs: Any
 ) -> WorldModelTask:

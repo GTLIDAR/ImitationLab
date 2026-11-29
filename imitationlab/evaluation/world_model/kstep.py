@@ -40,6 +40,10 @@ from imitationlab.runners.launch_compat import add_launcher_args
 parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
 parser.add_argument("--task", default="imitation-g1-v1")
 parser.add_argument("--checkpoint", required=True)
+parser.add_argument(
+    "--compare-checkpoint",
+    help="Score another MLP dynamics checkpoint on the exact same collected transitions.",
+)
 parser.add_argument("--num-envs", type=int, default=1024)
 parser.add_argument("--steps", type=int, default=400)
 parser.add_argument("--warmup-steps", type=int, default=100)
@@ -85,7 +89,10 @@ def main() -> int:
             build_actor,
         )
         from imitationlab.algorithms.common.world_model.replay import SequenceReplay
-        from imitationlab.algorithms.common.world_model.task import load_task
+        from imitationlab.algorithms.common.world_model.task import (
+            euler_transition,
+            load_task,
+        )
 
         env = gym.make(args.task, cfg=env_cfg).unwrapped
         dev = env.device
@@ -109,19 +116,6 @@ def main() -> int:
             sensor_noise=bool(cfg.get("sensor_noise", True)),
             **task_kwargs,
         )
-        structured = bool(cfg.get("wm_structured", False))
-        dyn = DynamicsModel(
-            task.wm_input_dim,
-            task.increment_dim,
-            cfg["wm_hidden"],
-            structured=structured,
-        ).to(dev)
-        dyn.load_state_dict(ck["dynamics_state_dict"])
-        if structured:
-            task.bind_structured()
-            integrate, error_norm = task.structured_integrate, dyn.inc_norm
-        else:
-            integrate, error_norm = task.integrate, dyn.out_norm
         meta = ck.get("policy_meta") or {}
         actor = build_actor(
             str(meta.get("actor_arch", "flat")),
@@ -183,101 +177,154 @@ def main() -> int:
             starts = torch.arange(0, args.steps - K, 4, device=dev)
             tau = starts.repeat_interleave(env.num_envs)
             envs = torch.arange(env.num_envs, device=dev).repeat(len(starts))
-            out = {
-                "checkpoint": args.checkpoint,
-                "frames": ck.get("cumulative_env_frames"),
-                "hours": float(ck.get("cumulative_train_seconds", 0.0)) / 3600,
-                "num_envs": args.num_envs,
-                "steps": args.steps,
-                "action_noise_std": noise,
-                "task_model": task_model,
-                "wm_structured": structured,
-                "actor_residual": residual,
-                "model": {},
-                "mean_increment": {},
-            }
-            scale = torch.maximum(error_norm.std(), task.increment_floor)
-            acc = {name: {k: [] for k in ks} for name in ("model", "mean_increment")}
-            for chunk in torch.split(torch.arange(len(tau), device=dev), 8192):
-                win = rp.window(tau[chunk], envs[chunk], K + 1)
-                mask = torch.cumprod(win["valid"].float(), 1)
-                ctx = win["context"][:, 0]
-                for name in ("model", "mean_increment"):
-                    s = win["state"][:, 0]
-                    for j in range(K):
-                        if name == "model":
-                            inc = dyn(
-                                task.wm_input(s, win["action"][:, j], ctx),
-                                bf16=bool(cfg.get("bf16", True)),
-                            )
-                        else:
-                            inc = dyn.out_norm.mean.expand(s.shape[0], -1)
-                        s = integrate(s, inc)
-                        k = j + 1
-                        if k not in ks:
-                            continue
-                        m = mask[:, j] > 0
-                        if not m.any():
-                            continue
-                        true = win["state"][m, k]
-                        pred = s[m]
-                        e = task.state_error(pred, true)
-                        tp = unpack(true)
-                        pp = unpack(pred)
-                        bt, _ = task.kin(
-                            tp[0],
-                            quat_wxyz_to_matrix(tp[1]),
-                            tp[4],
-                            G1_TRACKED_BODY_NAMES,
-                        )
-                        bp, _ = task.kin(
-                            pp[0],
-                            quat_wxyz_to_matrix(pp[1]),
-                            pp[4],
-                            G1_TRACKED_BODY_NAMES,
-                        )
-                        acc[name][k].append(
-                            torch.stack(
-                                (
-                                    e[:, 0:3].norm(dim=-1) * 1000,
-                                    e[:, 3:6].norm(dim=-1) * 180 / math.pi,
-                                    e[:, 12:41].abs().mean(-1) * 180 / math.pi,
-                                    (bp - bt).norm(dim=-1).mean(-1) * 1000,
-                                    (
-                                        (bp - pp[0].unsqueeze(1))
-                                        - (bt - tp[0].unsqueeze(1))
-                                    )
-                                    .norm(dim=-1)
-                                    .mean(-1)
-                                    * 1000,
-                                    (e / scale).square().mean(-1),
-                                ),
-                                -1,
-                            )
-                        )
-            cols = (
-                "root_pos_mm",
-                "root_rot_deg",
-                "joint_pos_deg",
-                "body_pos_world_mm",
-                "body_pos_local_mm",
-                "normalized",
-            )
-            for name in acc:
-                for k in ks:
-                    if not acc[name][k]:
-                        continue
-                    vals = torch.cat(acc[name][k])
-                    out[name][f"k{k}"] = {
-                        c: float(vals[:, i].mean()) for i, c in enumerate(cols)
-                    }
-                    out[name][f"k{k}"].update(
-                        {
-                            f"{c}_p90": float(vals[:, i].quantile(0.9))
-                            for i, c in enumerate(cols[:5])
-                        }
+
+            def score(path, weights):
+                cfg = weights["wm_config"]
+                if cfg.get("task_model", WMBPTTConfig.task_model) != task_model or dict(
+                    cfg.get("task_kwargs") or {}
+                ) != dict(ck["wm_config"].get("task_kwargs") or {}):
+                    raise ValueError(
+                        "Compared models must share the task model and task_kwargs."
                     )
-                    out[name][f"k{k}"]["windows"] = int(vals.shape[0])
+                if cfg.get("dynamics_model", "mlp") != "mlp":
+                    raise ValueError(
+                        "This evaluator supports MLP dynamics checkpoints."
+                    )
+                ode_substeps = int(cfg.get("ode_substeps", 1))
+                structured = bool(cfg.get("wm_structured", False))
+                dyn = DynamicsModel(
+                    task.wm_input_dim,
+                    task.increment_dim,
+                    cfg["wm_hidden"],
+                    structured=structured,
+                ).to(dev)
+                dyn.load_state_dict(weights["dynamics_state_dict"])
+                if structured:
+                    task.bind_structured()
+                    integrate, error_norm = task.structured_integrate, dyn.inc_norm
+                else:
+                    integrate, error_norm = task.integrate, dyn.out_norm
+                out = {
+                    "checkpoint": path,
+                    "collection_checkpoint": args.checkpoint,
+                    "seed": args.seed,
+                    "frames": weights.get("cumulative_env_frames"),
+                    "hours": float(weights.get("cumulative_train_seconds", 0.0)) / 3600,
+                    "num_envs": args.num_envs,
+                    "steps": args.steps,
+                    "action_noise_std": noise,
+                    "task_model": task_model,
+                    "wm_structured": structured,
+                    "ode_substeps": ode_substeps,
+                    "actor_residual": residual,
+                    "model": {},
+                    "mean_increment": {},
+                }
+                scale = torch.maximum(error_norm.std(), task.increment_floor)
+                acc = {
+                    name: {k: [] for k in ks} for name in ("model", "mean_increment")
+                }
+                for chunk in torch.split(torch.arange(len(tau), device=dev), 8192):
+                    win = rp.window(tau[chunk], envs[chunk], K + 1)
+                    mask = torch.cumprod(win["valid"].float(), 1)
+                    ctx = win["context"][:, 0]
+                    for name in ("model", "mean_increment"):
+                        s = win["state"][:, 0]
+                        for j in range(K):
+                            if name == "model" and ode_substeps > 1:
+                                s = euler_transition(
+                                    task,
+                                    dyn,
+                                    s,
+                                    win["action"][:, j],
+                                    ctx,
+                                    ode_substeps,
+                                    bf16=bool(cfg.get("bf16", True)),
+                                )
+                            else:
+                                if name == "model":
+                                    inc = dyn(
+                                        task.wm_input(s, win["action"][:, j], ctx),
+                                        bf16=bool(cfg.get("bf16", True)),
+                                    )
+                                else:
+                                    inc = dyn.out_norm.mean.expand(s.shape[0], -1)
+                                s = integrate(s, inc)
+                            k = j + 1
+                            if k not in ks:
+                                continue
+                            m = mask[:, j] > 0
+                            if not m.any():
+                                continue
+                            true = win["state"][m, k]
+                            pred = s[m]
+                            e = task.state_error(pred, true)
+                            tp = unpack(true)
+                            pp = unpack(pred)
+                            bt, _ = task.kin(
+                                tp[0],
+                                quat_wxyz_to_matrix(tp[1]),
+                                tp[4],
+                                G1_TRACKED_BODY_NAMES,
+                            )
+                            bp, _ = task.kin(
+                                pp[0],
+                                quat_wxyz_to_matrix(pp[1]),
+                                pp[4],
+                                G1_TRACKED_BODY_NAMES,
+                            )
+                            acc[name][k].append(
+                                torch.stack(
+                                    (
+                                        e[:, 0:3].norm(dim=-1) * 1000,
+                                        e[:, 3:6].norm(dim=-1) * 180 / math.pi,
+                                        e[:, 12:41].abs().mean(-1) * 180 / math.pi,
+                                        (bp - bt).norm(dim=-1).mean(-1) * 1000,
+                                        (
+                                            (bp - pp[0].unsqueeze(1))
+                                            - (bt - tp[0].unsqueeze(1))
+                                        )
+                                        .norm(dim=-1)
+                                        .mean(-1)
+                                        * 1000,
+                                        (e / scale).square().mean(-1),
+                                    ),
+                                    -1,
+                                )
+                            )
+                cols = (
+                    "root_pos_mm",
+                    "root_rot_deg",
+                    "joint_pos_deg",
+                    "body_pos_world_mm",
+                    "body_pos_local_mm",
+                    "normalized",
+                )
+                for name in acc:
+                    for k in ks:
+                        if not acc[name][k]:
+                            continue
+                        vals = torch.cat(acc[name][k])
+                        out[name][f"k{k}"] = {
+                            c: float(vals[:, i].mean()) for i, c in enumerate(cols)
+                        }
+                        out[name][f"k{k}"].update(
+                            {
+                                f"{c}_p90": float(vals[:, i].quantile(0.9))
+                                for i, c in enumerate(cols[:5])
+                            }
+                        )
+                        out[name][f"k{k}"]["windows"] = int(vals.shape[0])
+                return out
+
+            out = score(args.checkpoint, ck)
+            if args.compare_checkpoint:
+                out["comparison"] = score(
+                    args.compare_checkpoint,
+                    torch.load(
+                        args.compare_checkpoint, map_location=dev, weights_only=False
+                    ),
+                )
         print(json.dumps(out, indent=1))
         if args.output_json:
             with open(args.output_json, "w") as fh:
