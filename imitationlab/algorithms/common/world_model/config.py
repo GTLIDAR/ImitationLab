@@ -123,11 +123,6 @@ class WMBPTTConfig:
     """``mlp``: SuperMimic's ``DynamicsModel``. ``diffsr``: ``DiffSRDynamics``
     with its mean read-out W phi + b as f, phi trained by the denoising loss on
     every window transition plus the k-step loss on the read-out."""
-    flow_mode: str = "off"
-    """Structured MLP dynamics: off, residual conditional flow, or full conditional flow."""
-    ode_substeps: int = 1
-    """Euler steps of the shared tangent field per held action (one control period).
-    One evaluation recovers the ordinary increment model exactly."""
     diffsr_feature_dim: int = 128
     diffsr_embed_dim: int = 512
     diffsr_num_noises: int = 16
@@ -551,28 +546,6 @@ def validate_options(config: WMBPTTTrainerConfig, task: Any) -> None:
     The default config passes. Env-side pairs belong in ``ImitationG1EnvCfg``.
     """
     wm = config.wm
-    if wm.flow_mode not in ("off", "residual", "full"):
-        raise ValueError("wm.flow_mode must be off, residual, or full.")
-    if wm.flow_mode != "off" and (
-        not wm.wm_structured
-        or wm.dynamics_model != "mlp"
-        or wm.actor_source != "imagined"
-        or wm.actor_estimator != "pathwise"
-    ):
-        raise ValueError(
-            "Conditional flow needs structured MLP dynamics and the imagined pathwise actor."
-        )
-    if wm.ode_substeps < 1:
-        raise ValueError("wm.ode_substeps must be positive.")
-    if wm.ode_substeps > 1 and (
-        wm.wm_structured
-        or wm.dynamics_model != "mlp"
-        or wm.actor_source == "real"
-        or wm.actor_estimator == "rebar"
-    ):
-        raise ValueError(
-            "Multiple ODE substeps need plain MLP increments and an imagined SuperMimic actor."
-        )
     if not 0.0 <= wm.actor_ema < 1.0:
         msg = f"wm.actor_ema must be in [0, 1), got {wm.actor_ema}."
         raise ValueError(msg)

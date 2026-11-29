@@ -4,15 +4,6 @@ Start with README.md and the relevant setup, training, or contribution guide.
 Run commands from the repository root. Pixi manages the native packages and
 Isaac Lab. The optional official SuperMimic baseline uses its own uv environment.
 
-## Experiment approval
-
-Before setting up or running any experiment, including a pilot, present the
-proposed setup to the user and wait for explicit approval. Identify the baseline
-recipe, every planned override, and how results will be compared. If the setup
-changes after approval, get approval for the revision before proceeding.
-
-## Development
-
 Keep policy learners and encoders simulator-independent where possible. Put the
 G1 observation, action, reward, and reset contract in the environment package.
 Keep live and imagined observation assembly consistent. `imitation-g1-v1` is
