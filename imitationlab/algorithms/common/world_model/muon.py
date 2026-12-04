@@ -62,6 +62,7 @@ class MuonAdam:
         lr: float,
         betas: tuple[float, float] = (0.9, 0.95),
         capturable: bool = False,
+        weight_decay: float = 0.0,
         **adam_kw: Any,
     ) -> None:
         hidden = {id(p) for p in hidden_matrices(mlps)}
@@ -79,21 +80,30 @@ class MuonAdam:
             self.muon = torch.optim.Muon(
                 muon,
                 lr=torch.tensor(float(lr), device=dev),
-                weight_decay=0.0,
+                weight_decay=weight_decay,
                 adjust_lr_fn="match_rms_adamw",
             )
             self.adam = torch.optim.Adam(
                 adam,
                 lr=torch.tensor(float(lr), device=dev),
                 betas=betas,
+                weight_decay=weight_decay,
+                decoupled_weight_decay=True,
                 fused=True,
                 capturable=True,
             )
         else:
             self.muon = torch.optim.Muon(
-                muon, lr=lr, weight_decay=0.0, adjust_lr_fn="match_rms_adamw"
+                muon, lr=lr, weight_decay=weight_decay, adjust_lr_fn="match_rms_adamw"
             )
-            self.adam = torch.optim.Adam(adam, lr=lr, betas=betas, **adam_kw)
+            self.adam = torch.optim.Adam(
+                adam,
+                lr=lr,
+                betas=betas,
+                weight_decay=weight_decay,
+                decoupled_weight_decay=True,
+                **adam_kw,
+            )
 
     @property
     def param_groups(self) -> list[dict[str, Any]]:
@@ -114,9 +124,6 @@ class MuonAdam:
         )
 
         for g in self.muon.param_groups:
-            if g["weight_decay"] != 0.0:
-                msg = "MuonAdam's tensor-lr step has no weight decay"
-                raise ValueError(msg)
             for p in g["params"]:
                 if p.grad is None:
                     continue
@@ -138,6 +145,9 @@ class MuonAdam:
                 d = update.to(p.dtype) * (
                     g["lr"] * -ratio
                 )  # fp32 product (a bf16 update times a 0-dim tensor stays bf16)
+                if g["weight_decay"]:
+                    decay = 1 - g["lr"] * g["weight_decay"]
+                    p.mul_(decay if ok is None else torch.where(ok, decay, 1.0))
                 p.add_(d if ok is None else torch.where(ok, d, 0.0))
 
     @torch.no_grad()
@@ -194,3 +204,27 @@ class MuonAdam:
             for g, lr in zip(self.param_groups, lrs, strict=True):
                 lr.fill_(float(g["lr"]))
                 g["lr"] = lr
+
+
+def restore_legacy_mlx_moments(model, optimizer: MuonAdam, saved: dict) -> None:
+    """Migrate the older name-keyed MLX sidecar into its native optimizer."""
+    names = {p: name for name, p in model.named_parameters()}
+    for opt, keys in (
+        (optimizer.muon, {"momentum_buffer": "muon"}),
+        (optimizer.adam, {"exp_avg": "adam_m", "exp_avg_sq": "adam_v"}),
+    ):
+        for group in opt.param_groups:
+            for p in group["params"]:
+                state = opt.state[p]
+                for target, source in keys.items():
+                    value = torch.as_tensor(saved[source][names[p]])
+                    if value.shape != p.shape:
+                        raise ValueError(f"Invalid optimizer moment for {names[p]}")
+                    state[target] = value.to(p)
+                if opt is optimizer.adam:
+                    device = (
+                        p.device
+                        if group.get("fused") or group.get("capturable")
+                        else "cpu"
+                    )
+                    state["step"] = torch.tensor(float(saved["adam_t"]), device=device)

@@ -1,4 +1,4 @@
-"""Every data file tracked under ``imitationlab/`` ships in the wheel.
+"""Every source data file under ``imitationlab/`` ships in the wheel.
 
 Pixi installs the package in editable mode, where a file that
 ``[tool.setuptools.package-data]`` does not name still loads. A wheel would
@@ -42,10 +42,17 @@ def _shipped(path: str, package_data: dict[str, list[str]]) -> bool:
     return False
 
 
-def test_tracked_data_files_are_package_data() -> None:
+def test_source_data_files_are_package_data() -> None:
     try:
         listing = subprocess.run(
-            ["git", "ls-files", "imitationlab"],
+            [
+                "git",
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "imitationlab",
+            ],
             cwd=REPO,
             check=True,
             capture_output=True,
@@ -56,7 +63,9 @@ def test_tracked_data_files_are_package_data() -> None:
     data_files = [
         path
         for path in listing.stdout.splitlines()
-        if not path.endswith(".py") and "/tests/" not in path
+        if not path.endswith(".py")
+        and "/tests/" not in path
+        and (REPO / path).is_file()
     ]
     assert data_files, "git ls-files returned no data files"
 
@@ -68,7 +77,7 @@ def test_tracked_data_files_are_package_data() -> None:
         if path not in NOT_SHIPPED and not _shipped(path, package_data)
     )
     assert not missing, (
-        "tracked files that a wheel would leave out; add them to "
+        "source files that a wheel would leave out; add them to "
         f"[tool.setuptools.package-data] in pyproject.toml: {missing}"
     )
 

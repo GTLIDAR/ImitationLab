@@ -7,6 +7,7 @@ name = "ImitationLab"
 # through the base-platform and static features below.
 platforms = [
     "linux-64",
+    { name = "osx-arm64-macos-14", platform = "osx-arm64", macos = "14.0" },
     { name = "linux-64-glibc-2-35", platform = "linux-64", glibc = "2.35" },
 ]
 requires-pixi = ">=0.83"
@@ -17,6 +18,8 @@ lint = "ruff check ."
 format-check = "ruff format --check ."
 typecheck = "ty check"
 check = { depends-on = ["lint", "format-check", "test-default"] }
+
+[feature.cpu-tests.tasks]
 test-algorithms = "pytest -q imitationlab/algorithms/tests"
 test-data-tools = "pytest -q imitationlab/data_tools/tests"
 # Env tests that import only the task math; the rest need Isaac Lab (test-isaaclab).
@@ -115,7 +118,34 @@ test-isaaclab = "env TERM=xterm OMNI_KIT_ACCEPT_EULA=YES pytest -q imitationlab/
 zero-agent = "test -n \"$MANIFEST\" || (echo 'zero-agent: set MANIFEST to a motion manifest, e.g. MANIFEST=data/lafan1/manifests/g1_lafan1_manifest.json pixi run -e isaaclab zero-agent' >&2 && exit 1) && env TERM=xterm OMNI_KIT_ACCEPT_EULA=YES python scripts/zero_agent.py --task imitation-g1-v1 --num-envs 4 --max-steps 20 --manifest \"$MANIFEST\""
 
 [feature.static]
-platforms = ["linux-64"]
+platforms = ["linux-64", "osx-arm64-macos-14"]
+
+[feature.steel-metal]
+platforms = ["osx-arm64-macos-14"]
+
+[feature.steel-metal.activation.env]
+STEEL_METAL_LIB = "$PIXI_PROJECT_ROOT/.pixi/steel-metal/f005504f95709c20bb6ca2c2c00ac44291e648cd/.build/release/libSteelC.dylib"
+
+[feature.steel-metal.tasks]
+build-steel = "bash scripts/setup/steel_metal/build_steel_metal.sh"
+test-metal = "pytest -q imitationlab/envs/steel_metal/tests"
+
+[feature.steel-metal.dependencies]
+python = "3.12.*"
+pytest = "*"
+tar = "*"  # The cluster archive tests require GNU tar's --transform.
+
+[feature.steel-metal.pypi-dependencies]
+imitationlab = { path = ".", editable = true }
+torch = "==2.12.0"
+tensordict = "==0.13.0"
+torchrl = "==0.13.3"
+# The reference-bank publisher uses the Hub 1.x upload_large_folder API.
+huggingface-hub = ">=1,<2"
+# The compiled learner updates and Steel's `.mlx()` buffers.
+mlx = ">=0.29"
+# SteelC is built from the same revision (see docs/setup.md).
+steel-metal = { git = "https://github.com/skild-ai/steel-metal.git", rev = "f005504f95709c20bb6ca2c2c00ac44291e648cd", subdirectory = "python" }
 
 [feature.static.dependencies]
 python = "3.12.*"
@@ -143,7 +173,8 @@ docs-build = "python docs/_site/build.py"
 docs-serve = "python -m http.server --directory docs/_build/html 8000"
 
 [environments]
-default = ["base-platform"]
-isaaclab = ["isaaclab"]
+default = ["base-platform", "cpu-tests"]
+steel-metal = { features = ["steel-metal", "cpu-tests"], no-default-feature = true }
+isaaclab = ["isaaclab", "cpu-tests"]
 static = { features = ["static"], no-default-feature = true }
 docs = { features = ["docs"], no-default-feature = true }

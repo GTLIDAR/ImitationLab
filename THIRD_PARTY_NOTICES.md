@@ -54,6 +54,7 @@ accompanies the source and binary distributions:
 - `imitationlab/data_tools/lafan1/setup.py`
 - `imitationlab/envs/isaaclab/__init__.py`
 - `imitationlab/envs/isaaclab/assets/robots/unitree.py`
+- `imitationlab/envs/isaaclab/task_model/g1_drives.py`
 - `imitationlab/envs/isaaclab/contracts/__init__.py`
 - `imitationlab/envs/isaaclab/contracts/command_channels.py`
 - `imitationlab/envs/isaaclab/envs/imitation_interface.py`

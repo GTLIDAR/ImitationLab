@@ -103,7 +103,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="imitationlab train",
         description=__doc__,
-        epilog="Additional arguments are passed to the Isaac Lab trainer.",
+        epilog="Additional arguments are passed to the selected backend's trainer.",
         allow_abbrev=False,
     )
     parser.add_argument(
@@ -125,7 +125,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--task", help=f"Task ID (default: {DEFAULT_TASK}).")
     parser.add_argument(
         "--hardware",
-        choices=("auto", "off", "small", "standard", "large", "xlarge"),
+        choices=("auto", "off", "small", "standard", "large", "xlarge", "m6-24gb"),
         default="auto",
         help="Choose execution sizes from local resources (default: auto); off keeps recipe sizes.",
     )
@@ -140,12 +140,43 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--checkpoint", type=Path, help="Resume using the saved run settings."
     )
+    parser.add_argument(
+        "--backend",
+        choices=("isaaclab", "steel-metal"),
+        help="Simulation backend. New runs default to Steel Metal on macOS and Isaac Lab elsewhere.",
+    )
     args, overrides = parser.parse_known_args(argv)
+    saved = {}
+    if args.checkpoint:
+        with reported_by(parser):
+            try:
+                saved = checkpoint_run_spec(args.checkpoint)
+            except MissingRunConfiguration:
+                pass
+        if saved and args.backend and args.backend != saved.get("backend", "isaaclab"):
+            parser.error("--backend must match the checkpoint to resume training")
+        args.backend = args.backend or saved.get("backend", "isaaclab")
+    args.backend = args.backend or (
+        "steel-metal" if sys.platform == "darwin" else "isaaclab"
+    )
+    if args.backend == "steel-metal":
+        from .steel_metal import build_launch_command
+
+        command = build_launch_command(parser, args, overrides, saved)
+        if args.dry_run:
+            print(shlex.join(command))
+        else:
+            os.execv(sys.executable, command)
+        return
+    if args.hardware == "m6-24gb":
+        parser.error("m6-24gb requires --backend steel-metal")
     with reported_by(parser):
-        _launch(parser, args, overrides)
+        _launch(parser, args, overrides, saved)
 
 
-def _launch(parser: argparse.ArgumentParser, args, overrides: list[str]) -> None:
+def _launch(
+    parser: argparse.ArgumentParser, args, overrides: list[str], saved_spec: dict
+) -> None:
     try:
         overrides = [*data_overrides(args.data), *overrides]
     except (ValueError, KeyError) as exc:
@@ -158,7 +189,7 @@ def _launch(parser: argparse.ArgumentParser, args, overrides: list[str]) -> None
             )
         checkpoint = resolve_checkpoint(args.checkpoint)
         try:
-            spec = checkpoint_run_spec(checkpoint)
+            spec = saved_spec or checkpoint_run_spec(checkpoint)
         except MissingRunConfiguration:
             if args.policy is None or args.data is None:
                 raise

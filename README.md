@@ -49,6 +49,9 @@ and interfaces can be compared on equal terms.
 
 ## Quick start
 
+On an Apple silicon Mac, the [Steel Metal setup](docs/setup.md#steel-metal-on-apple-silicon)
+runs G1 SuperMimic, DiffSR and SVG with explicit, FSQ or spectral commands.
+
 **Requirements:** Linux x86-64, an NVIDIA GPU, and
 [Pixi](https://pixi.sh) 0.83 or newer. Run commands from the repository root.
 

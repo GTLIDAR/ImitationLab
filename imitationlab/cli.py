@@ -161,6 +161,11 @@ def _evaluate(argv: list[str]) -> int:
     parser.add_argument(
         "--dry-run", action="store_true", help="Print the command and exit."
     )
+    parser.add_argument(
+        "--backend",
+        choices=("isaaclab", "steel-metal"),
+        help="Defaults to the checkpoint backend.",
+    )
     args, rest = parser.parse_known_args(argv)
     with reported_by(parser):
         return _run_evaluate(args, rest)
@@ -188,6 +193,39 @@ def _run_evaluate(args, rest: list[str]) -> int:
         if not args.policy or not args.data:
             raise
         saved = {"argv": [], "task": DEFAULT_TASK}
+    if (args.backend or saved.get("backend")) == "steel-metal":
+        policy = saved.get("policy") or args.policy or "supermimic"
+        if (
+            policy not in ("diffsr", "svg", "supermimic")
+            or args.policy not in (None, policy)
+            or saved.get("task", DEFAULT_TASK) != DEFAULT_TASK
+        ):
+            raise UserError("Incompatible Steel Metal checkpoint policy or task")
+        data = args.data or saved.get("data", {}).get("directory")
+        if not data:
+            raise UserError("Pass --data with a packed bank or G1 LAFAN1 CSV directory")
+        seed = args.seed if args.seed is not None else saved.get("seed", 42)
+        command = [
+            "evaluate",
+            "--checkpoint",
+            str(checkpoint),
+            "--data",
+            str(data),
+            "--output",
+            str(args.output),
+            "--num-envs",
+            str(args.num_envs),
+            "--seed",
+            str(seed),
+            "--steps",
+            str(args.steps),
+        ]
+        command.extend(("--policy", policy))
+        if args.overwrite:
+            command.append("--overwrite")
+        return _execute(
+            "imitationlab.runners.steel_metal", [*command, *rest], args.dry_run
+        )
     previous = saved.get("argv", [])
     algo = (
         ("PPO" if saved["policy"] == "ppo" else "WMBPTT")

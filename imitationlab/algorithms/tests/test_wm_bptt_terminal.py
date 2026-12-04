@@ -425,3 +425,53 @@ def test_the_terminal_path_compiles_without_recompiling() -> None:
         for _ in range(2):
             obs = update(agent, obs, stats)
     assert all(torch.isfinite(p).all() for p in agent.dynamics.parameters())
+
+
+def test_invalid_finite_final_rows_are_excluded_from_fit_and_norms():
+    class InvalidTerminal(harness.FinalObsFakeEnv):
+        invalid = 0
+
+        def step(self, action):
+            out = super().step(action)
+            if final := out[-1].get("final_obs"):
+                valid = torch.zeros_like(final["_env_ids"], dtype=torch.bool)
+                final["valid"] = valid
+                self.invalid += valid.numel()
+            return out
+
+    agent = harness.make_agent(
+        env_cls=InvalidTerminal, num_envs=32, **ON, norm_from_collection=True
+    )
+    agent.ensure_replay()
+    obs, _ = agent._isaac.reset()
+    stats = defaultdict(list)
+    for _ in range(70):
+        obs = agent._collect_step(obs, stats)
+    assert agent._isaac.invalid > 0
+    assert not agent.replay.has_terminal.any()
+    assert agent.dynamics.out_norm.count == 70 * 32 - agent._isaac.invalid
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+@pytest.mark.parametrize("head", [False, True])
+def test_wm_windows_match_full_windows_after_wrap(terminal, head):
+    rp = filled(EP * 3, capacity=11, terminal_states=terminal)
+    if head:
+        rp.use_device_head(fill=True)
+    rp.push[2] = True
+    rp.context.copy_(rp.state[..., :1])
+    gen = torch.Generator().manual_seed(17)
+    tau, env = rp.sample_starts(24, 4, gen)
+    oracle = rp.window(tau, env, 5)
+    expected = {k: oracle[k] for k in ("state", "next_state")}
+    expected.update(
+        action=oracle["action"][:, :-1],
+        context=oracle["context"][:, 0],
+        valid=oracle["valid"].float(),
+    )
+    if terminal:
+        expected["ended"] = oracle["ended"].float()
+    batch = rp.wm_windows(3, 8, 4, gen.manual_seed(17))
+    torch.testing.assert_close(
+        batch, {k: v.unflatten(0, (3, 8)) for k, v in expected.items()}, rtol=0, atol=0
+    )

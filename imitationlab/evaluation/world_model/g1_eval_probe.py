@@ -318,7 +318,7 @@ class EvalProbe:
             sampler.bin_rank, int(wm.eprobe_win), float(wm.eprobe_decay)
         )
         self.focus_set = False
-        seed = int(getattr(getattr(env, "cfg", None), "seed", None) or 0)
+        seed = int(getattr(getattr(env, "cfg", env), "seed", None) or 0)
         self.generator = torch.Generator().manual_seed(seed)
         cap = int(getattr(wm, "eprobe_max_worlds", 0))
         self.schedule = None
@@ -453,6 +453,17 @@ class EvalProbe:
         return torch.load(path, map_location="cpu", weights_only=False)
 
     # -- the schedule --------------------------------------------------------
+    def _select_sweep(self) -> int:
+        lead = int(
+            torch.randint(
+                self.lead_min, self.lead_max + 1, (1,), generator=self.generator
+            )
+        )
+        if self.schedule is not None:
+            selected = self.schedule.draw().to(self.all_ranks.device)
+            self.ranks, self.tiles = self.all_ranks[selected], self.all_tiles[selected]
+        return lead
+
     def tick(self, iteration: int, payload: Callable[[], dict[str, Any]]) -> None:
         """Iteration ``iteration``, before its collection: a running sweep's failures
         applied when due, then a new sweep started on a sweep iteration (NDM Gym's
@@ -466,19 +477,12 @@ class EvalProbe:
                 raise RuntimeError(
                     "wm.eprobe_async too small: a sweep is still pending."
                 )
-            lead = int(
-                torch.randint(
-                    self.lead_min, self.lead_max + 1, (1,), generator=self.generator
-                )
+            lead = self._select_sweep()
+            geometry = (
+                {"ranks": self.ranks.cpu(), "tiles": self.tiles.cpu()}
+                if self.schedule is not None
+                else {}
             )
-            geometry = {}
-            if self.schedule is not None:
-                selected = self.schedule.draw().to(self.all_ranks.device)
-                self.ranks, self.tiles = (
-                    self.all_ranks[selected],
-                    self.all_tiles[selected],
-                )
-                geometry = {"ranks": self.ranks.cpu(), "tiles": self.tiles.cpu()}
             due = apply_iteration(
                 iteration,
                 lead,

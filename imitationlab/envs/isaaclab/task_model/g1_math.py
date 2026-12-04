@@ -87,6 +87,12 @@ def pack(
 
 
 CONTROL_DT = 0.02
+RESET_NOISE_WIDTHS = {
+    "position": (0.05, 0.05, 0.01),
+    "rotation": (0.1, 0.1, 0.2),
+    "linear_velocity": (0.5, 0.5, 0.2),
+    "angular_velocity": (0.52, 0.52, 0.78),
+}
 REFERENCE_TABLE_LIMIT_BYTES = 8 * 2**30
 """Largest table of one kind: LAFAN1 needs 1.2 GiB of goals, a BONES bank about 129."""
 TABLE_CHUNK = 4096
@@ -304,6 +310,14 @@ def joint_limits(
     )
 
 
+def soft_joint_limits(
+    device: torch.device | str, dtype: torch.dtype = torch.float32, factor: float = 0.9
+) -> Tensor:
+    limits = joint_limits(device, dtype)
+    mid = limits.mean(-1, keepdim=True)
+    return mid + factor * (limits - mid)
+
+
 def mirror_joint_map(
     names: tuple[str, ...] = G1_ISAACLAB_JOINT_NAMES,
 ) -> tuple[list[int], list[float]]:
@@ -395,6 +409,7 @@ class G1ReferenceLibrary:
         managed: bool = False,
         host_shared: bool = False,
         shared_file: str = "",
+        state_builder=None,
     ) -> None:
         """``host_mapped`` (env ``library_host_mapped``): keep ``states`` in host
         memory registered with CUDA (``HostMappedTensor``) and expose its device alias,
@@ -436,6 +451,9 @@ class G1ReferenceLibrary:
         self.goal_table: Tensor | None = None
         self.body_table: tuple[Tensor, Tensor, Tensor, Tensor] | None = None
         self.num_rows = int((self.start + self.length).max().item())
+        if state_builder is not None:
+            self.states = state_builder(self)
+            return
         if self.host_mapped:
             if self.device.type != "cuda":
                 raise ValueError(
@@ -473,38 +491,49 @@ class G1ReferenceLibrary:
             # The trainer publishes this descriptor only after construction and
             # a device synchronization. Never rewrite the shared rows here.
             return
+
+        def read(span):
+            index = torch.arange(span.start, span.stop, device=tm.storage_device)
+            return tm.rb[index]["qpos"]
+
         for lo in range(0, self.num_rows, chunk):
             hi = min(lo + chunk, self.num_rows)
-            rows = tm.rb[torch.arange(lo, hi, device=tm.storage_device)]["qpos"]
-            self.states[lo:hi, :7].copy_(rows[:, :7])
-            self.states[lo:hi, 13:42].copy_(rows[:, 7:36])
-        # A second chunked pass needs only neighboring stored poses; no body
-        # arrays, full-bank matrix rotations, or whole-bank temporary copy.
-        for lo in range(0, self.num_rows, chunk):
-            hi = min(lo + chunk, self.num_rows)
-            index = torch.arange(lo, hi, device=self.device)
-            rank = torch.searchsorted(self.start, index, right=True) - 1
-            first = self.start[rank]
-            last = first + self.length[rank] - 1
-            prev = (index - 1).maximum(first)
-            nxt = (index + 1).minimum(last)
-            dt = ((nxt - prev).float() * CONTROL_DT).unsqueeze(-1)
-            s0, s1 = self.states[prev], self.states[nxt]
-            self.states[lo:hi, 7:10] = (s1[:, :3] - s0[:, :3]) / dt
-            self.states[lo:hi, 10:13] = (
-                rotation_vector(
-                    quat_wxyz_to_matrix(s1[:, 3:7])
-                    @ quat_wxyz_to_matrix(s0[:, 3:7]).transpose(-1, -2)
-                )
-                / dt
-            )
-            self.states[lo:hi, 42:71] = (s1[:, 13:42] - s0[:, 13:42]) / dt
+            self.states[lo:hi].copy_(self.state_chunk(read, lo, hi))
         if self.managed:
             torch.cuda.synchronize(self.device)
             self._host_mapping.prefer_host(False)
             self._host_mapping.read_mostly(True)
         if host_shared:
             torch.cuda.synchronize(self.device)
+
+    def state_chunk(self, read_qpos, lo: int, hi: int) -> Tensor:
+        """Build physical states from a contiguous range of host or device qpos."""
+        # One halo on either side. The endpoint of a clip uses a one-sided difference.
+        base = max(0, lo - 1)
+        block = read_qpos(slice(base, min(self.num_rows, hi + 1))).to(
+            self.device, torch.float32
+        )
+        index = torch.arange(lo, hi, device=self.device)
+        rank = torch.searchsorted(self.start, index, right=True) - 1
+        first = self.start[rank]
+        prev = (index - 1).maximum(first)
+        nxt = (index + 1).minimum(first + self.length[rank] - 1)
+        a, b = block[prev - base], block[nxt - base]
+        dt = ((nxt - prev).float() * CONTROL_DT)[:, None]
+        ang = rotation_vector(
+            quat_wxyz_to_matrix(b[:, 3:7]) @ quat_wxyz_to_matrix(a[:, 3:7]).mT
+        )
+        q = block[lo - base : hi - base]
+        return torch.cat(
+            (
+                q[:, :7],
+                (b[:, :3] - a[:, :3]) / dt,
+                ang / dt,
+                q[:, 7:],
+                (b[:, 7:] - a[:, 7:]) / dt,
+            ),
+            -1,
+        )
 
     @classmethod
     def from_qpos(
@@ -516,6 +545,8 @@ class G1ReferenceLibrary:
         managed: bool = False,
         host_shared: bool = False,
         shared_file: str = "",
+        state_builder=None,
+        device=None,
     ) -> G1ReferenceLibrary:
         """Build from already ordered 50 Hz rows (also useful for CPU tests)."""
         from types import SimpleNamespace
@@ -534,16 +565,23 @@ class G1ReferenceLibrary:
         )
         return cls(
             SimpleNamespace(trajectory_manager=tm),
-            qpos.device,
+            device or qpos.device,
+            state_builder=state_builder,
             host_mapped=host_mapped,
             managed=managed,
             host_shared=host_shared,
             shared_file=shared_file,
         )
 
+    #: The rows and tables are files the device reads in place (Steel Metal's
+    #: ``map_reference``): they take no device memory.
+    file_mapped: bool = False
+
     def resident_bytes(self) -> int:
         """Bytes of the rows and tables on the device; a host-mapped or managed bank's
         rows live in host memory (managed: migrating as read) and count 0 here."""
+        if self.file_mapped:
+            return 0
         tables = (
             *(self.body_table or ()),
             *(() if self.goal_table is None else (self.goal_table,)),
@@ -861,10 +899,15 @@ class G1MDP:
         rank: Tensor,
         frame: Tensor,
         noise: bool = False,
+        ref: G1ReferenceFrames | None = None,
     ) -> Tensor:
         _, quat, _, omega, q, qd = unpack(state)
         rotation = quat_wxyz_to_matrix(quat)
-        ref = self.library.ref_state(rank, frame)
+        ref_rotation = (
+            ref.root_rot
+            if ref is not None
+            else quat_wxyz_to_matrix(self.library.ref_state(rank, frame)[..., 3:7])
+        )
         obs = torch.cat(
             (
                 q - self.default_q - context[..., 1:30],
@@ -872,9 +915,7 @@ class G1MDP:
                 rotate(rotation.transpose(-1, -2), omega),
                 -rotation[..., 2, :],
                 action,
-                matrix_to_rot6d(
-                    rotation.transpose(-1, -2) @ quat_wxyz_to_matrix(ref[..., 3:7])
-                ),
+                matrix_to_rot6d(rotation.transpose(-1, -2) @ ref_rotation),
             ),
             -1,
         )
@@ -1014,13 +1055,21 @@ class G1MDP:
         return total, parts
 
     def termination(
-        self, state: Tensor, rank: Tensor, frame: Tensor, hard: bool = False
+        self,
+        state: Tensor,
+        rank: Tensor,
+        frame: Tensor,
+        hard: bool = False,
+        ref: G1ReferenceFrames | None = None,
     ) -> Tensor:
-        ref = self.library.ref_state(rank, frame)
-        ez = (ref[..., 2] - state[..., 2]).abs()
+        if ref is None:
+            row = self.library.ref_state(rank, frame)
+            height, rotation = row[..., 2], quat_wxyz_to_matrix(row[..., 3:7])
+        else:
+            height, rotation = ref.root_pos[..., 2], ref.root_rot
+        ez = (height - state[..., 2]).abs()
         er = (
-            quat_wxyz_to_matrix(ref[..., 3:7])[..., 2, 2]
-            - quat_wxyz_to_matrix(state[..., 3:7])[..., 2, 2]
+            rotation[..., 2, 2] - quat_wxyz_to_matrix(state[..., 3:7])[..., 2, 2]
         ).abs()
         if hard:
             return (ez > 0.25) | (er > 0.8)

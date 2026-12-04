@@ -193,7 +193,18 @@ def test_auto_is_default_and_caller_args_file_wins(tmp_path, capsys, monkeypatch
     user_args.write_text(
         "--num-envs 32\nagent.wm.imagine_batch=16\nenv.library_host_mapped=true\n"
     )
-    main(["train", "--data", str(bank), "--args-file", str(user_args), "--dry-run"])
+    main(
+        [
+            "train",
+            "--backend",
+            "isaaclab",
+            "--data",
+            str(bank),
+            "--args-file",
+            str(user_args),
+            "--dry-run",
+        ]
+    )
     argv = expand_args_files(shlex.split(capsys.readouterr().out), environ={})
     values = dict(x.split("=", 1) for x in argv if "=" in x)
     assert flag_value(argv, "--num-envs") == "32"
@@ -208,7 +219,7 @@ def test_resume_and_off_skip_hardware_detection(tmp_path, capsys, monkeypatch):
         pytest.fail("Resume and off must not redetect or resize hardware")
 
     monkeypatch.setattr("imitationlab.runners.hardware.detect_hardware", fail)
-    main(["train", "--hardware", "off", "--dry-run"])
+    main(["train", "--backend", "isaaclab", "--hardware", "off", "--dry-run"])
     capsys.readouterr()
     ckpt = tmp_path / "model.pt"
     torch.save(

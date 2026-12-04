@@ -1,0 +1,37 @@
+diff --git a/Sources/Assets/MJCF/MJCFBuilder.swift b/Sources/Assets/MJCF/MJCFBuilder.swift
+index 25497ef..4928c74 100644
+--- a/Sources/Assets/MJCF/MJCFBuilder.swift
++++ b/Sources/Assets/MJCF/MJCFBuilder.swift
+@@ -17,6 +17,7 @@ struct MJCFBuilder {
+     var defaults = MJCFDefaults(root: nil, file: "", report: &dummyReport)
+     /// Mesh assets: name -> (file URL, scale).
+     var meshes: [String: (url: URL, scale: SIMD3<Double>)] = [:]
++    var meshHullLimits: [String: Int] = [:]
+     var meshCache: [String: TriangleMesh] = [:]
+     var materials: [String: SIMD3<Double>] = [:]
+     /// Description body of each named MJCF body, its world pose at the reference configuration,
+@@ -157,7 +158,10 @@ struct MJCFBuilder {
+                 meshes[name] = (
+                     compiler.meshDirectory.appendingPathComponent(f), try a.vector("scale") ?? SIMD3(1, 1, 1)
+                 )
+-                for key in a.unknown(["name", "file", "scale", "class"]) {
++                if let limit = try a.number("maxhullvert"), limit >= 4 {
++                    meshHullLimits[name] = Int(limit)
++                }
++                for key in a.unknown(["name", "file", "scale", "class", "maxhullvert"]) {
+                     report.ignore(path, key, "mesh attribute not read")
+                 }
+             case "material":
+diff --git a/Sources/Assets/MJCF/MJCFGeoms.swift b/Sources/Assets/MJCF/MJCFGeoms.swift
+index cb58141..da5d5a6 100644
+--- a/Sources/Assets/MJCF/MJCFGeoms.swift
++++ b/Sources/Assets/MJCF/MJCFGeoms.swift
+@@ -87,7 +87,7 @@ extension MJCFBuilder {
+                 meshCache[name] = mesh
+             }
+             let hull = try AssetGeometry.collisionHull(
+-                mesh, maxVertices: options.maxHullVertices, element: a.path,
++                mesh, maxVertices: min(options.maxHullVertices, meshHullLimits[name] ?? .max), element: a.path,
+                 report: &report, file: file, path: asset.url.path)
+             return GeomShape(geometry: .convexHull(hull), pose: pose, mesh: mesh)
+         default:

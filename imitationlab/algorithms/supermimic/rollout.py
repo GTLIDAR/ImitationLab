@@ -185,41 +185,11 @@ class ImaginedRollouts:
         ].sum()
         return tau[idx], env[idx]
 
-    def _imagine(
-        self,
-        batch: int,
-        *,
-        grad: bool,
-        estimator: str | None = None,
-        horizon: int | None = None,
-        starts: tuple[Tensor, Tensor] | None = None,
-        std: float | None = None,
-        generator: torch.Generator | None = None,
-        start_perturb: float = 0.0,
-    ) -> dict[str, Tensor]:
-        """Imagined H-step rollouts from replay states.
-
-        ``estimator`` selects what ``objective`` differentiates to: ``pathwise``
-        (deterministic actor, gradient through the model), ``reparam`` (actions
-        ``mu + std eps``, gradient through the sample and the model) or
-        ``score_function`` (same samples, gradient through ``log pi`` only;
-        the model is traversed without gradient). None: the configured
-        ``actor_estimator`` when ``grad``, else pathwise. ``horizon`` and
-        ``starts`` (replay rows ``tau`` and env indices) override the config
-        and the uniform start sampling (gradient probes); ``generator`` draws
-        the action noise. ``start_perturb`` > 0 kicks the start states
-        (``wm.imag_start_perturb``, which the actor update passes).
-        """
-        wm = self.config.wm
-        t = self.task
+    def _imagination_start(
+        self, batch, H, starts=None, generator=None, start_perturb=0.0
+    ):
+        t, wm = self.task, self.config.wm
         assert self.replay is not None
-        H = int(horizon or wm.horizon)
-        est = estimator or (wm.actor_estimator if grad else "pathwise")
-        if est not in ("pathwise", "reparam", "score_function"):
-            msg = f"unknown estimator {est!r}"
-            raise ValueError(msg)
-        sf = est == "score_function"
-        sigma = float(wm.sf_action_std if std is None else std)
         h = t.history
         checked = getattr(t, "valid_imagination_start", None) is not None
         if starts is None and checked and wm.no_sync:
@@ -257,6 +227,48 @@ class ImaginedRollouts:
         if start_perturb > 0:
             # After ``prop``: the history stays the recorded one, as in NDM Gym.
             state = t.perturb_start(state, start_perturb, generator)  # type: ignore[attr-defined]
+        return state, prop, prev_action, ctx, rank, frame
+
+    def _imagine(
+        self,
+        batch: int,
+        *,
+        grad: bool,
+        estimator: str | None = None,
+        horizon: int | None = None,
+        starts: tuple[Tensor, Tensor] | None = None,
+        std: float | None = None,
+        generator: torch.Generator | None = None,
+        start_perturb: float = 0.0,
+    ) -> dict[str, Tensor]:
+        """Imagined H-step rollouts from replay states.
+
+        ``estimator`` selects what ``objective`` differentiates to: ``pathwise``
+        (deterministic actor, gradient through the model), ``reparam`` (actions
+        ``mu + std eps``, gradient through the sample and the model) or
+        ``score_function`` (same samples, gradient through ``log pi`` only;
+        the model is traversed without gradient). None: the configured
+        ``actor_estimator`` when ``grad``, else pathwise. ``horizon`` and
+        ``starts`` (replay rows ``tau`` and env indices) override the config
+        and the uniform start sampling (gradient probes); ``generator`` draws
+        the action noise. ``start_perturb`` > 0 kicks the start states
+        (``wm.imag_start_perturb``, which the actor update passes).
+        """
+        wm = self.config.wm
+        t = self.task
+        assert self.replay is not None
+        H = int(horizon or wm.horizon)
+        est = estimator or (wm.actor_estimator if grad else "pathwise")
+        if est not in ("pathwise", "reparam", "score_function"):
+            msg = f"unknown estimator {est!r}"
+            raise ValueError(msg)
+        sf = est == "score_function"
+        sigma = float(wm.sf_action_std if std is None else std)
+        state, prop, prev_action, ctx, rank, frame = self._imagination_start(
+            batch, H, starts, generator, start_perturb
+        )
+        batch = state.shape[0]
+        frame0 = frame
         if wm.reference_window:
             # After ``prop``, which read the history's frames by bank rank. From here
             # ``rank`` is the rollout's window slot; the window spans the start frame,
@@ -295,6 +307,7 @@ class ImaginedRollouts:
             action, mu, nxt, r, d, prop = step_fn(
                 state, prop, prev_action, ctx, rank, frame, eps, sf
             )
+            self._submit_device_work()
             actions.append(action)
             mus.append(mu)
             end = t.clip_end(rank, frame).float()
@@ -361,7 +374,7 @@ class ImaginedRollouts:
             "alives": torch.stack(alives, 1),
             "ctx": ctx,
             "rank": rank,
-            "frame0": start["frame"],
+            "frame0": frame0,
         }
         if sf and grad:
             with torch.no_grad():

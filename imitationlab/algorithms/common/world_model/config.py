@@ -162,7 +162,8 @@ class WMBPTTConfig:
     every env, as NDM Gym does, not on the first transitions of the sampled windows.
     An episode's last transition counts, from the true state in ``final_obs``, with
     or without ``fit_terminal_transitions``. Pushed and non-finite rows do not count.
-    ``norm_freeze_samples`` then counts collected transitions."""
+    ``norm_freeze_samples`` then counts collected transitions for these norms.
+    The MLX structured output normalizer fits sampled replay transitions."""
 
     # -- imagination / actor --------------------------------------------------
     horizon: int = 32
@@ -323,6 +324,13 @@ class WMBPTTConfig:
     combo50b's 3 full-batch steps per 24-step rollout (ablation)."""
     critic_grad_clip_norm: float = 1.0
 
+    ac_update_backend: str = "torch"
+    """Compiled MLX pathwise updates on explicit imagined trajectories on MPS."""
+    wm_update_backend: str = "torch"
+    """MLX on MPS fits a structured MLP with Muon/Adam or AdamW. It publishes the
+    model after all replay batches and saves moments in the native optimizer format.
+    Requires task.mlx_world_model_math; wm.no_sync uses the Torch backend."""
+
     # -- schedule ---------------------------------------------------------------
     fused_adam: bool = False
     """Fused Adam kernels for every optimizer: one launch per step. Changes
@@ -357,6 +365,13 @@ class WMBPTTConfig:
     sampling bounds too; recorded critics and score correction still select a
     variable number of rows and are refused. Needs ``fused_adam``. Log rows still
     read the device."""
+    overlap_env_step: bool = False
+    """Run each update while the env computes a step, on an env that steps in two
+    halves (``step_async`` and ``step_wait``; Steel Metal). An iteration's last
+    steps carry one update each: the world model's, then the actor and critic's.
+    An update therefore samples the replay without the outcome of the step it
+    runs beside, and the world model no longer sees its iteration's steps. The
+    initial replay fill is unchanged. Needs imagined actor and critic rollouts."""
     update_graphs: bool = False
     """Capture the world-model update (every batch, from sampling to the optimizer
     step) and the actor-critic update (imagination, actor step, policy average,
@@ -538,6 +553,20 @@ def validate_residual(
             raise ValueError(msg)
 
 
+def supports_mlx_ac(wm, device):
+    return (
+        str(device).split(":")[0] == "mps"
+        and wm.goal == "explicit"
+        and wm.actor_estimator == "pathwise"
+        and wm.actor_source == wm.critic_source == "imagined"
+        and wm.actor_arch == "flat"
+        and wm.wm_structured
+        and wm.dynamics_model == "mlp"
+        and not wm.no_sync
+        and not wm.update_graphs
+    )
+
+
 def validate_options(config: WMBPTTTrainerConfig, task: Any) -> None:
     """Refuse option values and combinations ``WMBPTT`` cannot honour.
 
@@ -592,9 +621,8 @@ def validate_options(config: WMBPTTTrainerConfig, task: Any) -> None:
         if wm.dynamics_model != "mlp":
             msg = f"wm.wm_opt=muon runs on the MLP world model, not dynamics_model={wm.dynamics_model!r}."
             raise ValueError(msg)
-        if wm.wm_weight_decay != 0:
-            msg = "wm.wm_opt=muon has no weight decay; set wm.wm_weight_decay to 0."
-            raise ValueError(msg)
+    if wm.wm_weight_decay < 0:
+        raise ValueError("wm.wm_weight_decay must be nonnegative")
     for name in ("elementwise_3x3", "compile_eager", "combo_kernels"):
         if getattr(wm, name) and not wm.compile:
             msg = f"wm.{name} acts inside compiled functions; set wm.compile."
@@ -675,6 +703,29 @@ def validate_options(config: WMBPTTTrainerConfig, task: Any) -> None:
         if getattr(wm, name) and not getattr(task, "final_obs_is_post_step", False):
             msg = f"wm.{name} reads the true state after a step from final_obs, which this task's env does not hold."
             raise ValueError(msg)
+    if wm.ac_update_backend not in ("torch", "mlx"):
+        raise ValueError("wm.ac_update_backend must be torch or mlx")
+    if wm.ac_update_backend == "mlx" and not (
+        supports_mlx_ac(wm, config.device) and callable(getattr(task, "mlx_task", None))
+    ):
+        raise ValueError(
+            "MLX actor-critic requires MPS, explicit flat pathwise imagined rollouts, structured MLP dynamics, mlx_task and no CUDA graph/no_sync options"
+        )
+    if wm.wm_update_backend not in ("torch", "mlx"):
+        msg = (
+            f"wm.wm_update_backend must be torch or mlx, got {wm.wm_update_backend!r}."
+        )
+        raise ValueError(msg)
+    if wm.wm_update_backend == "mlx":
+        if not (wm.wm_structured and wm.dynamics_model == "mlp"):
+            msg = "wm.wm_update_backend=mlx covers wm.wm_structured with wm.dynamics_model=mlp."
+            raise ValueError(msg)
+        if wm.no_sync:
+            msg = "wm.wm_update_backend=mlx does not cover wm.no_sync."
+            raise ValueError(msg)
+        if not hasattr(task, "mlx_world_model_math"):
+            msg = "wm.wm_update_backend=mlx needs a task with mlx_world_model_math (G1TrackingTask)."
+            raise ValueError(msg)
     if wm.no_sync:
         if not wm.fused_adam:
             msg = "wm.no_sync skips a non-finite step with the fused Adam; set wm.fused_adam."
@@ -685,6 +736,9 @@ def validate_options(config: WMBPTTTrainerConfig, task: Any) -> None:
         if wm.actor_estimator == "rebar":
             msg = "wm.no_sync does not cover rebar's variable-size score-correction diagnostics."
             raise ValueError(msg)
+    if wm.overlap_env_step and "real" in (wm.actor_source, wm.critic_source):
+        msg = "wm.overlap_env_step updates beside a step whose outcome is not recorded yet; recorded actor and critic windows read it."
+        raise ValueError(msg)
     if wm.graph_early and not wm.update_graphs:
         msg = (
             "wm.graph_early sets when wm.update_graphs captures; set wm.update_graphs."

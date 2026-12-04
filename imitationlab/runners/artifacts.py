@@ -108,11 +108,11 @@ def checkpoint_run_spec(checkpoint: str | Path) -> dict:
 
     payload = torch.load(path, map_location="cpu", weights_only=False)
     if isinstance(payload.get("imitationlab"), dict):
-        return _resolve_bundle(payload["imitationlab"], path.parent)
+        return checkpoint_metadata(payload["imitationlab"], path.parent)
     for root in (path.parent, path.parent.parent):
         metadata = root / "run.json"
         if metadata.is_file():
-            return _resolve_bundle(json.loads(metadata.read_text()), root)
+            return checkpoint_metadata(json.loads(metadata.read_text()), root)
         command = root / "command.txt"
         if command.is_file():
             tokens = shlex.split(command.read_text())
@@ -145,7 +145,8 @@ def checkpoint_run_spec(checkpoint: str | Path) -> dict:
     )
 
 
-def _resolve_bundle(spec: dict, root: Path) -> dict:
+def checkpoint_metadata(spec: dict, root: Path) -> dict:
+    """Resolve portable paths and verify the encoder against the saved file digest."""
     import copy
 
     spec = copy.deepcopy(spec)

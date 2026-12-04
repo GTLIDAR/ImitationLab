@@ -46,6 +46,17 @@ class RunningNorm(nn.Module):
         self.register_buffer("count", torch.zeros((), dtype=torch.float64))
         self.register_buffer("frozen", torch.zeros((), dtype=torch.bool))
 
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        if self.count.dtype == torch.int64:
+            destination[prefix + "count"] = self.count.cpu().double()
+
+    def _load_from_state_dict(self, state_dict, prefix, *args):
+        key = prefix + "count"
+        if key in state_dict and self.count.dtype == torch.int64:
+            state_dict = {**state_dict, key: state_dict[key].long()}
+        super()._load_from_state_dict(state_dict, prefix, *args)
+
     @torch.no_grad()
     def update(self, x: Tensor) -> None:
         if bool(self.frozen):
@@ -60,7 +71,7 @@ class RunningNorm(nn.Module):
         delta = bmean - self.mean
         w = n / tot
         self.mean += (delta * w).to(self.mean.dtype)
-        m2 = self.var * self.count + bvar * n + delta.square() * (self.count * n / tot)
+        m2 = self.var * self.count + bvar * n + delta.square() * (self.count * w)
         self.var.copy_((m2 / tot).to(self.var.dtype))
         self.count.copy_(tot)
 

@@ -23,19 +23,12 @@ from imitationlab.envs.isaaclab.task_model.g1_kinematics import (
     quat_wxyz_to_matrix,
 )
 from imitationlab.envs.isaaclab.task_model.quat import quat_exp, quat_mul
+from imitationlab.envs.isaaclab.task_model.g1_math import RESET_NOISE_WIDTHS
 
 
 #: The observation group WMBPTT reads, and the only one `wm_only_observations`
 #: computes.
 WM_GROUP = "wm"
-
-#: Half-widths of the reset perturbations.
-RESET_NOISE_WIDTHS = {
-    "position": (0.05, 0.05, 0.01),
-    "rotation": (0.1, 0.1, 0.2),
-    "linear_velocity": (0.5, 0.5, 0.2),
-    "angular_velocity": (0.52, 0.52, 0.78),
-}
 
 _FAST_MASKED_CREDIT = fastpath_enabled("masked_credit")
 

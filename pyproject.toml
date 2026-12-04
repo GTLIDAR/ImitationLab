@@ -15,6 +15,7 @@ keywords = ["imitation learning", "motion tracking", "humanoid", "isaac lab", "r
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
+    "Operating System :: MacOS :: MacOS X",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
@@ -62,6 +63,8 @@ exclude = ["*.tests", "*.tests.*"]
 namespaces = true
 
 [tool.setuptools.package-data]
+"imitationlab.envs.steel_metal" = ["*.metal"]
+"imitationlab.envs.isaaclab.task_model.mlx" = ["*.metal"]
 "imitationlab.algorithms" = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 "imitationlab.data_tools" = ["LICENSE"]
 "imitationlab.runners.pipeline.cluster" = ["conf/*.yaml"]
