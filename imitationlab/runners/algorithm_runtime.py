@@ -215,10 +215,12 @@ class AlgorithmRuntime(Checkpointing, TrainingMetrics, Learner[CfgT]):
 
     def _synchronize_profile_device(self) -> None:
         """Drain queued accelerator work at an opt-in profiling boundary."""
-        if not self._iteration_profiling_enabled() or not torch.cuda.is_available():
+        if not self._iteration_profiling_enabled():
             return
         device = torch.device(self.device)
-        if device.type == "cuda":
+        if device.type == "mps":
+            torch.mps.synchronize()
+        elif device.type == "cuda" and torch.cuda.is_available():
             torch.cuda.synchronize(device)
 
     @contextmanager

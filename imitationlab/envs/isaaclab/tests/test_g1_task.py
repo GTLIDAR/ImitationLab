@@ -611,3 +611,70 @@ def test_explicit_matched_window_is_the_explicit_goal_regrouped(tmp_path, frame_
     assert torch.equal(frames[..., -9:], goal[..., :9])
     assert frames.shape[-1] == frame_dim
     assert latent.goal_binding()["encoder_heading"] == "forward"
+
+
+def test_state_math_matches_pytorch():
+    mx = pytest.importorskip("mlx.core")
+    from imitationlab.envs.isaaclab.task_model import g1_math
+    from imitationlab.envs.isaaclab.task_model.g1_mlx import G1WorldModelMath
+
+    task = G1WorldModelMath()
+    a, b = torch.randn(2, 64, 71, generator=torch.Generator().manual_seed(1))
+    a[:, 3:7] = torch.nn.functional.normalize(a[:, 3:7], dim=-1)
+    b = g1_math.integrate(a, (b[:, :70] * 0.05))
+    a[:2, 3:7] = torch.tensor([1.0, 0, 0, 0])
+    b[:2, 3:7] = torch.tensor([[0.0, 1, 0, 0], [0.0, 0, -1, 0]])
+    b[::2, 3:7] *= -1  # The relative rotation is invariant to quaternion sign.
+    action, context = torch.randn(64, 29), torch.randn(64, 33)
+    ma, mb = mx.array(a.numpy()), mx.array(b.numpy())
+    output = torch.randn(64, 70) * 0.05
+    mirror = g1_math.G1Mirror("cpu")
+    pairs = (
+        (
+            task.wm_input(ma, mx.array(action.numpy()), mx.array(context.numpy())),
+            torch.cat(
+                (
+                    g1_math.invariant_features(a),
+                    action,
+                    g1_math.normalize_context(context),
+                ),
+                -1,
+            ),
+        ),
+        (task.increment(ma, mb), g1_math.increment(a, b)),
+        (task.state_error(mb, ma), g1_math.state_error(b, a)),
+        (
+            task.structured_targets(ma, mb),
+            g1_math.structured_targets(a, b, g1_math.drift_weight(4)),
+        ),
+        (
+            task.structured_integrate(ma, mx.array(output.numpy())),
+            g1_math.structured_integrate(a, output, g1_math.drift_weight(4)),
+        ),
+        (task.mirror_state(ma), mirror.state(a)),
+        (task.mirror_context(mx.array(context.numpy())), mirror.context(context)),
+    )
+    for ours, theirs in pairs:
+        torch.testing.assert_close(
+            torch.tensor(ours.tolist()), theirs, atol=2e-5, rtol=1e-4
+        )
+
+
+def test_shared_reference_frame_matches_independent_live_reads():
+    lib = bank(moving=True)
+    mdp = G1MDP(lib, joint_limits("cpu").mean(-1))
+    ranks = torch.tensor([1, 0, 0])
+    frames = torch.tensor([6, 4, 19])
+    ref = lib.gather(ranks, frames)
+    state = lib.ref_state(ranks, frames - 1)
+    ctx, action = torch.zeros(3, 33), torch.randn(3, 29)
+    for fn, args in (
+        (mdp.proprio, (state, action, ctx, ranks, frames)),
+        (mdp.termination, (state, ranks, frames, True)),
+    ):
+        assert torch.equal(fn(*args), fn(*args, ref=ref))
+    reward_args = state, action, action, ranks, frames
+    expected, parts = mdp.reward(*reward_args)
+    actual, shared = mdp.reward(*reward_args, ref=ref)
+    assert torch.equal(actual, expected)
+    assert all(torch.equal(parts[k], shared[k]) for k in parts)

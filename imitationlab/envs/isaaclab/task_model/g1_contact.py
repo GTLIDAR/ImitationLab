@@ -121,18 +121,77 @@ def reference_contact(library, calibrated: bool, chunk: int = 65536) -> Tensor:
     slower than ``STANCE_SPEED`` horizontally, since the retargeted feet of some clips
     sit about 1 cm higher. Heights and speeds are FK link-origin values of the
     reference rows (``library.gather``)."""
+    if chunk <= 0:
+        raise ValueError("contact chunk must be positive")
     feet = library.body_index(FEET)
-    rank, frame = library._bank_rows()
-    z, speed = [], []
-    for lo in range(0, library.num_rows, chunk):
-        ref = library.gather(rank[lo : lo + chunk], frame[lo : lo + chunk])
-        z.append(ref.body_pos[:, feet, 2])
-        speed.append(ref.body_lin_vel[:, feet, :2].norm(dim=-1))
-    height = torch.cat(z)
+    device = library.start.device
+    contacts = torch.empty(library.num_rows, 2, device=device, dtype=torch.bool)
+    starts = library.start.tolist()
+    ends = (library.start + library.length).tolist()
+
+    def read(lo, hi):
+        rows = torch.arange(lo, hi, device=device)
+        ranks = torch.searchsorted(library.start, rows, right=True) - 1
+        ref = library.gather(ranks, rows - library.start[ranks])
+        return (
+            ranks,
+            ref.body_pos[:, feet, 2],
+            ref.body_lin_vel[:, feet, :2].norm(dim=-1),
+        )
+
     if not calibrated:
-        return height < CONTACT_Z
-    floor = clip_quantile(height, library.start, library.length, FLOOR_QUANTILE)
-    return (height < floor[rank] + FLOOR_MARGIN) & (torch.cat(speed) < STANCE_SPEED)
+        for lo in range(0, library.num_rows, chunk):
+            hi = min(lo + chunk, library.num_rows)
+            contacts[lo:hi] = read(lo, hi)[1] < CONTACT_Z
+        return contacts
+
+    first = 0
+    while first < len(starts):
+        lo, last = starts[first], first
+        while last + 1 < len(ends) and ends[last + 1] - lo <= chunk:
+            last += 1
+        hi = ends[last]
+        if hi - lo <= chunk:
+            ranks, height, speed = read(lo, hi)
+            floor = _clip_quantile_sorted(
+                height,
+                library.start[first : last + 1] - lo,
+                library.length[first : last + 1],
+                FLOOR_QUANTILE,
+            )
+            contacts[lo:hi] = (height < floor[ranks - first] + FLOOR_MARGIN) & (
+                speed < STANCE_SPEED
+            )
+        else:
+            floor = _long_clip_floor(read, lo, hi, chunk, device)
+            for i in range(lo, hi, chunk):
+                j = min(i + chunk, hi)
+                _, height, speed = read(i, j)
+                contacts[i:j] = (height < floor + FLOOR_MARGIN) & (speed < STANCE_SPEED)
+        first = last + 1
+    return contacts
+
+
+def _long_clip_floor(read, lo, hi, chunk, device):
+    """Select the interpolated order statistics of one oversized clip in file-backed columns."""
+    import tempfile
+
+    import numpy as np
+
+    n = hi - lo
+    with tempfile.TemporaryFile() as file:
+        heights = np.memmap(file, dtype=np.float32, mode="w+", shape=(2, n))
+        for i in range(lo, hi, chunk):
+            j = min(i + chunk, hi)
+            heights[:, i - lo : j - lo] = read(i, j)[1].T.cpu().numpy()
+        pos = np.float32(FLOOR_QUANTILE) * np.float32(n - 1)
+        below, above = int(pos), int(np.ceil(pos))
+        heights.partition((below, above), axis=1)
+        return torch.lerp(
+            torch.tensor(heights[:, below], device=device),
+            torch.tensor(heights[:, above], device=device),
+            float(pos - below),
+        )
 
 
 def contact_term(foot_pos: Tensor, foot_vel: Tensor, reference: Tensor) -> Tensor:

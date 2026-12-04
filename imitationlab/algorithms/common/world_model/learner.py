@@ -29,7 +29,7 @@ import dataclasses
 import math
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, MutableMapping
 from pathlib import Path
 from typing import Any
 
@@ -46,7 +46,10 @@ from imitationlab.algorithms.common.world_model.config import (
     validate_residual,
 )
 from imitationlab.algorithms.diffsr.training import build_dynamics, dynamics_loss
-from imitationlab.algorithms.common.world_model.muon import MuonAdam
+from imitationlab.algorithms.common.world_model.muon import (
+    MuonAdam,
+    restore_legacy_mlx_moments,
+)
 from imitationlab.algorithms.common.world_model.networks import (
     Critic,
     DynamicsModel,
@@ -67,6 +70,7 @@ from imitationlab.algorithms.common.world_model.speed_options import (
     apply_compile_options,
     atomic_save,
     cpu_snapshot,
+    device_work_submitter,
     full_checkpoint_due,
     gated_step,
     set_lr,
@@ -168,7 +172,9 @@ def _read_scalars(values: dict[str, Any]) -> dict[str, float]:
     device tensors instead of one each. A float32 value reaches float64 exactly
     either way, so the numbers are ``float``'s."""
     on_device = [
-        k for k, v in values.items() if isinstance(v, Tensor) and v.device.type != "cpu"
+        k
+        for k, v in values.items()
+        if isinstance(v, Tensor) and v.device.type not in ("cpu", "mps")
     ]
     read: dict[str, float] = {}
     if on_device:
@@ -177,6 +183,16 @@ def _read_scalars(values: dict[str, Any]) -> dict[str, float]:
         )
         read = dict(zip(on_device, stacked.tolist(), strict=True))
     return {k: read[k] if k in read else float(v) for k, v in values.items()}
+
+
+def _network_to(module: nn.Module, device: torch.device | str) -> nn.Module:
+    # MPS cannot transfer the float64 RunningNorm sample counter. Its integer
+    # count remains exact across long runs and loads older floating counters.
+    if torch.device(device).type == "mps":
+        for layer in module.modules():
+            if isinstance(layer, RunningNorm):
+                layer.count = layer.count.long()
+    return module.to(device)
 
 
 def _stacked(update: Callable[[dict[str, list]], None]) -> dict[str, Tensor]:
@@ -244,16 +260,19 @@ def deployed_policy(
             msg = f"policy_meta[{key!r}]={meta.get(key)!r} != the task's {value!r}"
             raise ValueError(msg)
     shape = actor_shape(meta)
-    actor = build_actor(
-        shape["actor_arch"],
-        task.policy_obs_dim,
-        task.action_dim,
-        shape["actor_hidden"],
-        1.0,
-        shape["actor_activation"],
-        goal_dim=shape.get("actor_goal_dim"),
-        latent_dim=int(shape.get("actor_latent_dim") or 32),
-    ).to(device)
+    actor = _network_to(
+        build_actor(
+            shape["actor_arch"],
+            task.policy_obs_dim,
+            task.action_dim,
+            shape["actor_hidden"],
+            1.0,
+            shape["actor_activation"],
+            goal_dim=shape.get("actor_goal_dim"),
+            latent_dim=int(shape.get("actor_latent_dim") or 32),
+        ),
+        device,
+    )
     residual = bool(meta.get("actor_residual", False))
     if residual:
         validate_residual(task)
@@ -285,6 +304,7 @@ class WorldModelLearner(
     _residual: bool = False
     _structured: bool = False
     _mirror_rows: int = 0
+    _submit_device_work: Callable[[], None] = staticmethod(lambda: None)  # type: ignore[assignment]
     _eprobe: Any = None
     """``wm.eprobe_share``: the env's evaluation probe, from ``train`` to its end."""
     _eprobe_resume: dict[str, Any] | None = None
@@ -330,7 +350,19 @@ class WorldModelLearner(
         self._mirror_rows = int(wm.wm_batch_size * wm.wm_mirror)
         if self._mirror_rows:
             self.task.bind_mirror()  # type: ignore[attr-defined]
-        self._isaac = _find_isaac_env(env)
+        self._mlx_wm: Any = None
+        self._mlx_ac: Any = None
+        self._isaac = getattr(self.task, "isaac_env", None)
+        if self._isaac is None:
+            self._isaac = _find_isaac_env(env)
+        if wm.overlap_env_step and not (
+            hasattr(self._isaac, "step_async") and hasattr(self._isaac, "step_wait")
+        ):
+            msg = "wm.overlap_env_step needs an env with step_async and step_wait (Steel Metal)."
+            raise ValueError(msg)
+        self._submit_device_work = device_work_submitter(
+            self._get_device(config.device)
+        )
         self._frames_processed = 0
         self._resume_frame_offset = 0
         self._iteration = 0
@@ -354,7 +386,7 @@ class WorldModelLearner(
     def _construct_policy(self) -> TensorDictModule:
         wm = self.config.wm
         t = self.task
-        self.dynamics = self._construct_dynamics().to(self.device)
+        self.dynamics = _network_to(self._construct_dynamics(), self.device)
         # The flat entries are the baseline's metadata; ``wm.actor_arch=enc_dec`` adds its own.
         self._actor_meta: dict[str, Any] = {
             "actor_hidden": list(wm.actor_hidden),
@@ -367,9 +399,10 @@ class WorldModelLearner(
                 actor_goal_dim=int(t.policy_goal_dim),
             )
         self.actor = self._build_actor(actor_shape(self._actor_meta))
-        self.critic = Critic(
-            t.critic_obs_dim, wm.critic_hidden, wm.critic_activation
-        ).to(self.device)
+        self.critic = _network_to(
+            Critic(t.critic_obs_dim, wm.critic_hidden, wm.critic_activation),
+            self.device,
+        )
         self.policy_net = WMPolicy(t, self.actor, wm.bf16, self._residual)
         if wm.actor_ema > 0:
             self.actor_avg = ActorAverage(self.actor, wm.actor_ema)
@@ -385,16 +418,19 @@ class WorldModelLearner(
     def _build_actor(self, shape: dict[str, Any]) -> nn.Module:
         """An actor of ``shape`` (``actor_shape``) on this task's observation and action."""
         t = self.task
-        return build_actor(
-            shape["actor_arch"],
-            t.policy_obs_dim,
-            t.action_dim,
-            shape["actor_hidden"],
-            self.config.wm.actor_output_scale,
-            shape["actor_activation"],
-            goal_dim=shape.get("actor_goal_dim"),
-            latent_dim=int(shape.get("actor_latent_dim") or 32),
-        ).to(self.device)
+        return _network_to(
+            build_actor(
+                shape["actor_arch"],
+                t.policy_obs_dim,
+                t.action_dim,
+                shape["actor_hidden"],
+                self.config.wm.actor_output_scale,
+                shape["actor_activation"],
+                goal_dim=shape.get("actor_goal_dim"),
+                latent_dim=int(shape.get("actor_latent_dim") or 32),
+            ),
+            self.device,
+        )
 
     def _construct_dynamics(self) -> nn.Module:
         wm, t = self.config.wm, self.task
@@ -455,6 +491,7 @@ class WorldModelLearner(
                 self.dynamics,
                 [self.dynamics.net],
                 lr=wm.wm_lr,
+                weight_decay=wm.wm_weight_decay,
                 betas=(0.9, 0.999),
                 **adam_kw,
             )
@@ -498,6 +535,7 @@ class WorldModelLearner(
                 self.dynamics,
                 [self.dynamics.net],
                 lr=wm.wm_lr,
+                weight_decay=wm.wm_weight_decay,
                 betas=(0.9, 0.999),
                 capturable=True,
             )
@@ -647,10 +685,17 @@ class WorldModelLearner(
         else:
             norm.update(x)
 
-    @torch.no_grad()
     def _collect_step(
         self, obs: dict[str, Any], stats: dict[str, list]
     ) -> dict[str, Any]:
+        rows, action = self._begin_collect_step(obs)
+        return self._finish_collect_step(rows, action, self._isaac.step(action), stats)
+
+    @torch.no_grad()
+    def _begin_collect_step(
+        self, obs: dict[str, Any]
+    ) -> tuple[dict[str, Tensor], Tensor]:
+        """Choose the action for ``obs`` and record the row it is taken from."""
         wm = self.config.wm
         rows = self.task.read_obs(obs[self.task.obs_group])
         feat = self._policy_features(rows)
@@ -672,7 +717,20 @@ class WorldModelLearner(
             rows["push"],
             policy_action=mean_action,
         )
-        obs, reward, terminated, truncated, extras = self._isaac.step(action)
+        return rows, action
+
+    @torch.no_grad()
+    def _finish_collect_step(
+        self,
+        rows: dict[str, Tensor],
+        action: Tensor,
+        result: tuple[Any, ...],
+        stats: dict[str, list],
+    ) -> dict[str, Any]:
+        """Record what the env returned for the newest row's step."""
+        wm = self.config.wm
+        assert self.replay is not None
+        obs, reward, terminated, truncated, extras = result
         self.replay.set_outcome(reward.reshape(-1), terminated.reshape(-1).bool())
         done = (terminated | truncated).reshape(-1).bool()
         self._track_episodes(reward.reshape(-1), done)
@@ -716,7 +774,11 @@ class WorldModelLearner(
             if wm.fit_terminal_transitions:
                 finite = torch.isfinite(ended["state"]).all(-1)
                 stats["wm/terminal_nonfinite"].append((~finite).sum().float())
-                self.replay.set_terminal(ids, ended["state"], finite & ~ended["push"])
+                self.replay.set_terminal(
+                    ids,
+                    ended["state"],
+                    finite & ~ended["push"] & final.get("valid", True),
+                )
         if wm.norm_from_collection:
             after = self.task.read_obs(obs[self.task.obs_group])
             state, push = (
@@ -731,6 +793,8 @@ class WorldModelLearner(
                 & torch.isfinite(state).all(-1)
                 & torch.isfinite(rows["state"]).all(-1)
             )
+            if final is not None and "valid" in final:
+                keep[ids] &= final["valid"]
             self._update_wm_norms((rows["state"], state, action, rows["context"]), keep)
 
     @torch.no_grad()
@@ -807,15 +871,52 @@ class WorldModelLearner(
         step = self._wm_step_fn() if grad else self._wm_step
         for j in range(k):
             state, err = step(state, win["action"][:, j], ctx, win["next_state"][:, j])
+            self._submit_device_work()
             errs.append(err)
             if not grad:
                 state = state.detach()
         return torch.stack(errs, 1), rollout_mask(win, k)
 
+    def _mlx_world_model(self):
+        """``wm.wm_update_backend=mlx``: the compiled update, built from the current model."""
+        if self._mlx_wm is None:
+            from imitationlab.algorithms.common.world_model.mlx_dynamics import (  # noqa: PLC0415
+                HybridWorldModel,
+            )
+
+            wm = self.config.wm
+            self._mlx_wm = HybridWorldModel(
+                self.dynamics,
+                self.task.mlx_world_model_math(),  # type: ignore[attr-defined]
+                optimizer=self.wm_optim,
+                bf16=wm.bf16,
+                norm_from_collection=wm.norm_from_collection,
+                window=wm.wm_window,
+                mirror_rows=self._mirror_rows,
+                grad_clip_norm=wm.wm_grad_clip_norm,
+                norm_freeze_samples=wm.norm_freeze_samples,
+            )
+        return self._mlx_wm
+
     def _update_world_model(self, metrics: dict[str, list]) -> None:
         wm = self.config.wm
         k = wm.wm_window
         assert self.replay is not None
+        if wm.wm_update_backend == "mlx":
+            windows = self.replay.wm_windows(
+                wm.wm_batches_per_iter, wm.wm_batch_size, k
+            )
+            for name, values in (
+                self._mlx_world_model()
+                .step_many(windows, publish=wm.ac_update_backend != "mlx")
+                .items()
+            ):
+                metrics[name].extend(values.unbind())
+            return
+        if self._mlx_wm is not None:
+            self._mlx_wm.publish_to_torch()
+            self._mlx_wm.export_optimizer()
+            self._mlx_wm = None
         scale = self._error_scale()
         for _ in range(wm.wm_batches_per_iter):
             tau, env = self.replay.sample_starts(wm.wm_batch_size, k)
@@ -877,6 +978,18 @@ class WorldModelLearner(
         (state, next state, action, context), until they hold enough samples.
         ``wm.no_sync``: the invalid rows are masked, with no host read."""
         wm, d = self.config.wm, self.dynamics
+        if wm.norm_from_collection and wm.wm_update_backend == "mlx":
+            # MLX fits its structured output from replay. Collection owns these two norms.
+            limit = wm.norm_freeze_samples
+            if math.isfinite(limit):
+                limit = math.ceil(limit)
+            if d.in_norm.count < limit and valid.any():
+                s0, s1, action, context = (row[valid] for row in rows)
+                d.in_norm.update(self.task.wm_input(s0, action, context))
+                d.inc_norm.update(self.task.increment(s0, s1))
+            for norm in (d.in_norm, d.inc_norm):
+                norm.frozen.logical_or_(norm.count >= limit)
+            return
         if wm.no_sync:
             live = d.out_norm.count < wm.norm_freeze_samples
             features = self._norm_features_fn()(*rows)
@@ -950,13 +1063,21 @@ class WorldModelLearner(
         L = wm.eval_window
         if self.replay.steps - self.replay.oldest < L + 2:
             return {}
-        tau, env = self.replay.sample_starts(wm.eval_batch, L)
-        win = self.replay.window(tau, env, L + 1)
-        errs, mask = self._wm_rollout(win, L, grad=False)
+        if wm.wm_update_backend == "mlx":
+            windows = self.replay.wm_windows(1, wm.eval_batch, L)
+            errs, mask, scale = self._mlx_world_model().evaluate(
+                {k: v[0] for k, v in windows.items()}
+            )
+        else:
+            if self._mlx_wm is not None:
+                self._mlx_wm.publish_to_torch()
+            tau, env = self.replay.sample_starts(wm.eval_batch, L)
+            win = self.replay.window(tau, env, L + 1)
+            errs, mask = self._wm_rollout(win, L, grad=False)
+            scale = self._error_scale()
         # Device values, read together: one host read per horizon (the selection's
         # size) and one for all values, rather than one per value.
         out: dict[str, Tensor] = {}
-        scale = self._error_scale()
         for k in (1, 8, 32):
             if k > L:
                 continue
@@ -1018,6 +1139,24 @@ class WorldModelLearner(
 
     def _update_actor_critic(self, metrics: dict[str, list]) -> None:
         wm = self.config.wm
+        if wm.ac_update_backend == "mlx":
+            if self._mlx_ac is None:
+                from .mlx_actor_critic import MLXActorCritic  # noqa: PLC0415
+
+                self._mlx_ac = MLXActorCritic(self)
+            start = self._imagination_start(
+                wm.imagine_batch, wm.horizon, start_perturb=wm.imag_start_perturb
+            )
+            for name, value in self._mlx_ac.update(
+                start, self.dynamics, self._mlx_wm, self._iteration
+            ).items():
+                metrics[name].append(value)
+            return
+        if self._mlx_ac is not None:
+            self._mlx_ac.export_optimizers()
+            self._mlx_ac = None
+        if self._mlx_wm is not None:
+            self._mlx_wm.publish_to_torch()
         real_actor = wm.actor_source == "real"
         self.dynamics.requires_grad_(False)
         self.critic.requires_grad_(False)
@@ -1034,7 +1173,8 @@ class WorldModelLearner(
             self.critic.requires_grad_(True)
         params = list(self.actor.net.parameters())
         gn = nn.utils.clip_grad_norm_(params, wm.actor_grad_clip_norm)
-        nn.utils.clip_grad_value_(params, wm.actor_grad_clip_value)
+        if wm.actor_grad_clip_value > 0:
+            nn.utils.clip_grad_value_(params, wm.actor_grad_clip_value)
         if wm.no_sync:
             self._step_if_finite(self.actor_optim, params, gn, "actor/nonfinite")
         elif torch.isfinite(gn):
@@ -1309,6 +1449,56 @@ class WorldModelLearner(
         for key, values in self._graphs[name]().items():
             metrics[key].extend(values.unbind(0))
 
+    def _prepare_updates(self) -> None:
+        self._set_lrs()
+        refresh = getattr(self.task, "refresh", None)
+        if callable(refresh):
+            refresh()  # e.g. curriculum-moved termination thresholds
+
+    def _updates_due(self) -> list[tuple[str, Callable[[dict[str, list]], None]]]:
+        """This iteration's updates: none until the replay holds a window, and no
+        actor-critic update during the world model's warm-up."""
+        wm = self.config.wm
+        assert self.replay is not None
+        held = self.replay.steps - self.replay.oldest
+        if held <= max(wm.wm_window, self.task.history) + 2:
+            return []
+        due = [("world_model", self._update_world_model)]
+        if self._iteration >= wm.wm_warmup_iters:
+            due.append(("actor_critic", self._update_actor_critic))
+        return due
+
+    def _collect_beside_updates(
+        self,
+        obs: dict[str, Any],
+        n_steps: int,
+        phase: MutableMapping[str, float],
+        metrics: dict[str, list],
+        stats: dict[str, list],
+    ) -> dict[str, Any]:
+        """``wm.overlap_env_step``: each update runs while the env computes a step.
+        The last steps carry one update each and the very last any that remain, so
+        an update samples the replay up to the row its step is taken from."""
+        due = self._updates_due()
+        first = max(0, n_steps - len(due))
+        for j in range(n_steps):
+            carried = due[max(0, j - first) : j - first + 1]
+            if j == n_steps - 1:
+                carried = due[max(0, j - first) :]
+            with self._profile_iteration_phase(phase, "collect"):
+                rows, action = self._begin_collect_step(obs)
+                self._isaac.step_async(action)
+            try:
+                for name, update in carried:
+                    with self._profile_iteration_phase(phase, name):
+                        self._run_update(name, update, metrics)
+            finally:  # a step in flight is always read back
+                with self._profile_iteration_phase(phase, "collect"):
+                    result = self._isaac.step_wait()
+            with self._profile_iteration_phase(phase, "collect"):
+                obs = self._finish_collect_step(rows, action, result, stats)
+        return obs
+
     @honours_train_time_budget
     def train(self) -> None:  # type: ignore[override]
         if self._inference_loaded:
@@ -1343,29 +1533,22 @@ class WorldModelLearner(
                     n_steps = max(n_steps, wm.min_replay_steps)
                 frames_before = self._frames_processed
                 phase: dict[str, float] = {}
-                with self._profile_iteration_phase(phase, "collect"):
-                    for _ in range(n_steps):
-                        obs = self._collect_step(obs, stats)
-                if not started:
-                    self._start_train_clock()
-                    started = True
-                self._set_lrs()
-                refresh = getattr(t, "refresh", None)
-                if callable(refresh):
-                    refresh()  # e.g. curriculum-moved termination thresholds
-                if (
-                    self.replay.steps - self.replay.oldest
-                    > max(wm.wm_window, t.history) + 2
-                ):
-                    with self._profile_iteration_phase(phase, "world_model"):
-                        self._run_update(
-                            "world_model", self._update_world_model, metrics
-                        )
-                    if self._iteration >= wm.wm_warmup_iters:
-                        with self._profile_iteration_phase(phase, "actor_critic"):
-                            self._run_update(
-                                "actor_critic", self._update_actor_critic, metrics
-                            )
+                if wm.overlap_env_step and started and n_steps > 0:
+                    self._prepare_updates()
+                    obs = self._collect_beside_updates(
+                        obs, n_steps, phase, metrics, stats
+                    )
+                else:
+                    with self._profile_iteration_phase(phase, "collect"):
+                        for _ in range(n_steps):
+                            obs = self._collect_step(obs, stats)
+                    if not started:
+                        self._start_train_clock()
+                        started = True
+                    self._prepare_updates()
+                    for name, update in self._updates_due():
+                        with self._profile_iteration_phase(phase, name):
+                            self._run_update(name, update, metrics)
                 for name, sec in phase.items():
                     metrics[f"perf/{name}_s"].append(torch.tensor(sec))
                 self._iteration += 1
@@ -1456,6 +1639,7 @@ class WorldModelLearner(
 
     def _deployed_payload(self) -> dict[str, Any]:
         """What a probe sweep runs: the checkpoint's policy entries, copied to the CPU."""
+        self._publish_mlx_checkpoint()
         return cpu_snapshot(
             {
                 "policy_state_dict": self.collector_policy.state_dict(),
@@ -1505,7 +1689,15 @@ class WorldModelLearner(
             **residual,
         }
 
+    def _publish_mlx_checkpoint(self) -> None:
+        if self._mlx_wm is not None:
+            self._mlx_wm.publish_to_torch()
+            self._mlx_wm.export_optimizer()
+        if self._mlx_ac is not None:
+            self._mlx_ac.export_optimizers()
+
     def _checkpoint_payload(self, frames: int) -> dict[str, Any]:
+        self._publish_mlx_checkpoint()
         payload = {
             "policy_state_dict": self.collector_policy.state_dict(),
             "policy_meta": self.policy_meta(),
@@ -1573,6 +1765,8 @@ class WorldModelLearner(
     ) -> dict[str, Any]:
         """A checkpoint whose policy interface matches this agent, and for a resume
         (not ``inference``) its actor's shape too."""
+        if torch.device(map_location).type == "mps":
+            map_location = "cpu"  # Checkpoints may contain float64 normalizer counts.
         data = torch.load(path, map_location=map_location, weights_only=False)
         meta = data.get("policy_meta") or {}
         if meta.get("arch") != ARCH_TAG:
@@ -1681,6 +1875,12 @@ class WorldModelLearner(
             ("critic", self.critic_optim),
         ):
             opt.load_state_dict(data["optimizers"][name])
+        # The compiled update is rebuilt from the loaded model and its own moments.
+        self._mlx_wm = self._mlx_ac = None
+        if "wm_mlx" in data["optimizers"]:
+            restore_legacy_mlx_moments(
+                self.dynamics, self.wm_optim, data["optimizers"]["wm_mlx"]
+            )
         self._conform_loaded_optimizers()
         if self._graphs is not None:
             # The loaded optimizer state is new tensors, which a captured graph does not

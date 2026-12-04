@@ -106,6 +106,16 @@ def apply_compile_options(wm: Any) -> None:
         combo_kernels()
 
 
+def device_work_submitter(device: Any) -> Callable[[], None]:
+    """A call that starts ``device`` on its queued work without waiting for it.
+    PyTorch holds MPS work back until a host read, so a rollout would execute
+    only once all of it is encoded; submitted after each step, a step executes
+    while the next is encoded. Other devices start work as it is queued."""
+    if torch.device(device).type != "mps":
+        return lambda: None
+    return torch.mps.Event().record
+
+
 def set_lr(optimizer: Any, lr: float) -> None:
     """Every group's learning rate; a tensor one (a capturable optimizer's) is
     written in place, for the CUDA graph that reads it."""
@@ -152,7 +162,7 @@ def update_norm_on_device(
     tot = norm.count + n
     delta = bmean - norm.mean
     mean = norm.mean + (delta * (n / tot)).to(norm.mean.dtype)
-    m2 = norm.var * norm.count + bvar * n + delta.square() * (norm.count * n / tot)
+    m2 = norm.var * norm.count + bvar * n + delta.square() * (norm.count * (n / tot))
     norm.mean.copy_(torch.where(live, mean, norm.mean))
     norm.var.copy_(torch.where(live, (m2 / tot).to(norm.var.dtype), norm.var))
     norm.count.copy_(torch.where(live, tot, norm.count))

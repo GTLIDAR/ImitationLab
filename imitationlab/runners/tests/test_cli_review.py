@@ -402,6 +402,8 @@ def test_packed_latent_training_keeps_reference_bank_off_gpu(
     )
     argv = [
         "train",
+        "--backend",
+        "isaaclab",
         "--interface",
         interface,
         "--policy",
@@ -446,6 +448,8 @@ def test_public_ppo_normalizes_unscaled_observations(tmp_path, capsys, interface
 
     argv = [
         "train",
+        "--backend",
+        "isaaclab",
         "--interface",
         interface,
         "--policy",
@@ -519,6 +523,8 @@ def test_command_interfaces_share_fast_learner_defaults(
         data.write_text("{}")
     argv = [
         "train",
+        "--backend",
+        "isaaclab",
         "--interface",
         interface,
         "--policy",

@@ -38,6 +38,32 @@ def test_help_does_not_require_simulator(command):
     assert "Isaac Sim" not in result.stderr
 
 
+@pytest.mark.parametrize("verb", ["train", "evaluate"])
+def test_metal_checkpoint_selects_backend_and_bank(tmp_path, capsys, verb):
+    model = tmp_path / "model.pt"
+    bank = tmp_path / "reference bank"
+    torch.save(
+        {
+            "imitationlab": {
+                "backend": "steel-metal",
+                "task": "imitation-g1-v1",
+                "data": {"directory": str(bank)},
+                "policy": "supermimic",
+                "interface": "explicit",
+                "seed": 17,
+            }
+        },
+        model,
+    )
+    assert main([verb, "--checkpoint", str(model), "--dry-run"]) == 0
+    args = shlex.split(capsys.readouterr().out)
+    assert "imitationlab.runners.steel_metal" in args
+    assert args[args.index("--data") + 1] == str(bank)
+    assert args[args.index("--checkpoint") + 1] == str(model)
+    if verb == "evaluate":
+        assert args[args.index("--seed") + 1] == "17"
+
+
 def test_legacy_checkpoint_recovers_architecture_and_evaluation_data(tmp_path, capsys):
     model = tmp_path / "models/model_step_32.pt"
     model.parent.mkdir()
@@ -128,3 +154,30 @@ def test_native_export_is_relocatable_and_preserves_weights(tmp_path):
     (moved / "encoder.pt").write_bytes(b"different encoder")
     with pytest.raises(ValueError, match="hash mismatch"):
         checkpoint_run_spec(moved / "model.pt")
+
+
+@pytest.mark.parametrize(
+    "platform,backend", [("darwin", "steel_metal"), ("linux", "train")]
+)
+def test_platform_selects_fresh_training_backend(
+    platform, backend, monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setattr(sys, "platform", platform)
+    data = tmp_path / "motion.json"
+    data.write_text("{}")
+    main(
+        [
+            "train",
+            "--data",
+            str(data),
+            "--hardware",
+            "off",
+            "--dry-run",
+            "agent.wm.horizon=12",
+        ]
+    )
+    command = shlex.split(capsys.readouterr().out)
+    assert (
+        "imitationlab.runners." + backend in command
+        and "agent.wm.horizon=12" in command
+    )

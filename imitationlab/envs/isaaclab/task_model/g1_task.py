@@ -236,7 +236,9 @@ def unwrap_isaac_env(env: Any) -> Any:
         if id(cur) in seen:
             continue
         seen.add(id(cur))
-        if hasattr(cur, "trajectory_manager") and hasattr(cur, "reward_manager"):
+        if hasattr(cur, "g1_default_q") or (
+            hasattr(cur, "trajectory_manager") and hasattr(cur, "reward_manager")
+        ):
             return cur
         for attr in ("base_env", "_env", "env", "unwrapped"):
             nxt = getattr(cur, attr, None)
@@ -342,11 +344,16 @@ class G1TrackingTask:
             )
         self.kin = self.library.kin
         self.body_names = self.library.body_names
-        robot = self.isaac_env.scene["robot"]
-        ids, _ = robot.find_joints(list(G1_ISAACLAB_JOINT_NAMES), preserve_order=True)
-        q0 = robot.data.default_joint_pos
-        q0 = q0.torch if hasattr(q0, "torch") else q0
-        self.default_q = q0[0, ids].to(device=self.device, dtype=torch.float32).clone()
+        q0 = getattr(self.isaac_env, "g1_default_q", None)
+        if q0 is None:
+            robot = self.isaac_env.scene["robot"]
+            ids, _ = robot.find_joints(
+                list(G1_ISAACLAB_JOINT_NAMES), preserve_order=True
+            )
+            q0 = robot.data.default_joint_pos
+            q0 = q0.torch if hasattr(q0, "torch") else q0
+            q0 = q0[0, ids]
+        self.default_q = q0.to(device=self.device, dtype=torch.float32).clone()
         self.mdp = getattr(self.isaac_env, "g1_mdp", None)
         if self.mdp is None:
             env_cfg = getattr(self.isaac_env, "cfg", None)
@@ -564,6 +571,9 @@ class G1TrackingTask:
         ``decimation``). The task fixes one control step of 0.02 s with four Newton
         substeps, so c = 0.625, NDM Gym's value. The state's velocities are the root
         link's and the joints', the rates of the positions the drift moves."""
+        if hasattr(self.isaac_env, "control_substeps"):
+            self._drift_weight = drift_weight(self.isaac_env.control_substeps)
+            return self._drift_weight
         cfg = getattr(self.isaac_env, "cfg", None)
         physics = getattr(getattr(cfg, "sim", None), "physics", None)
         substeps, decimation = (
@@ -584,6 +594,23 @@ class G1TrackingTask:
     def structured_integrate(self, state: Tensor, output: Tensor) -> Tensor:
         """``wm.wm_structured``: the next state from the model's outputs."""
         return structured_integrate(state, output, self._drift_weight)
+
+    def mlx_task(self):
+        """Bind immutable bank storage once; a table replacement returns a new binding."""
+        from .g1_mlx import G1MLXTask
+
+        if self.goal_mode != "explicit":
+            raise ValueError("MLX imagined task requires explicit G1 goals")
+        self._mlx_task = G1MLXTask.bind(self, getattr(self, "_mlx_task", None))
+        return self._mlx_task
+
+    def mlx_world_model_math(self):
+        """``wm.wm_update_backend=mlx``: this task's world-model state math in MLX."""
+        from imitationlab.envs.isaaclab.task_model.g1_mlx import G1WorldModelMath  # noqa: PLC0415
+
+        if self._drift_weight is None:
+            raise ValueError("wm.wm_update_backend=mlx needs wm.wm_structured.")
+        return G1WorldModelMath(self._drift_weight)
 
     def bind_reference_setpoint(self) -> None:
         """``wm.actor_residual``: bind ``reference_setpoint`` to the env and check it.
@@ -631,6 +658,8 @@ class G1TrackingTask:
     def _action_scale(self, option: str) -> Tensor:
         """The env's ``joint_pos`` action scale (29,) in ``G1_ISAACLAB_JOINT_NAMES``
         order: one positive value per joint, the same in every env."""
+        if hasattr(self.isaac_env, "g1_action_scale"):
+            return self.isaac_env.g1_action_scale
         manager = getattr(self.isaac_env, "action_manager", None)
         if manager is None:
             raise ValueError(

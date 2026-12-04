@@ -1,0 +1,24 @@
+diff --git a/Sources/Collision/Upload/CollisionShaderLibrary.swift b/Sources/Collision/Upload/CollisionShaderLibrary.swift
+index eb483fd..a40208c 100644
+--- a/Sources/Collision/Upload/CollisionShaderLibrary.swift
++++ b/Sources/Collision/Upload/CollisionShaderLibrary.swift
+@@ -104,6 +104,7 @@ final class CollisionShaderLibrary {
+             + (try text(Self.pairLibraryFiles.compactMap { name in urls.first { $0.lastPathComponent == name } }))
+             + layout
+         let options = MTLCompileOptions()
++        options.languageVersion = .version3_1
+         if #available(macOS 15.0, iOS 18.0, *) {
+             options.mathMode = .fast
+         } else {
+diff --git a/Sources/Solver/Integrator/SteelMetalSolver.swift b/Sources/Solver/Integrator/SteelMetalSolver.swift
+index 690bcbd..84f9adb 100644
+--- a/Sources/Solver/Integrator/SteelMetalSolver.swift
++++ b/Sources/Solver/Integrator/SteelMetalSolver.swift
+@@ -1409,6 +1409,7 @@ public final class SteelMetalSolver {
+             + (hasPropagation ? try propagationSource() : "")
+             + (hasArticulatedTorsion ? try SteelShaderResources.source("Serial/ArticulatedTorsion") : "")
+         let options = MTLCompileOptions()
++        options.languageVersion = .version3_1
+         if #available(macOS 15.0, *) {
+             options.mathMode = .fast
+         } else {

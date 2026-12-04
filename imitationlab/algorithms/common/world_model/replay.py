@@ -246,8 +246,35 @@ class SequenceReplay:
             "env_reward": self.env_reward[slot, e],
             "terminated": self.terminated[slot, e],
         }
-        es = out["episode_step"]
-        out["valid"] = (es[:, 1:] == es[:, :-1] + 1) & ~out["push"][:, 1:]
+        self._wm_targets(out, slot, e, out["episode_step"], out["push"][:, 1:])
+        return out
+
+    def wm_windows(
+        self,
+        batches: int,
+        batch: int,
+        span: int,
+        generator: torch.Generator | None = None,
+    ) -> dict[str, Tensor]:
+        """Sample K minibatches in one draw. Context is constant over each rollout."""
+        tau, env = self.sample_starts(batches * batch, span, generator)
+        slot = self._slot(tau[:, None] + torch.arange(span + 1, device=self.device))
+        e = env[:, None].expand_as(slot)
+        out = {
+            "state": self.state[slot, e],
+            "action": self.action[slot[:, :-1], e[:, :-1]],
+            "context": self.context[slot[:, 0], env],
+        }
+        self._wm_targets(
+            out, slot, e, self.episode_step[slot, e], self.push[slot[:, 1:], e[:, 1:]]
+        )
+        for key in ("valid", "ended"):
+            if key in out:
+                out[key] = out[key].float()
+        return {k: v.unflatten(0, (batches, batch)) for k, v in out.items()}
+
+    def _wm_targets(self, out, slot, e, es, push_next):
+        out["valid"] = (es[:, 1:] == es[:, :-1] + 1) & ~push_next
         out["next_state"] = out["state"][:, 1:]
         if self.terminal_state is not None:
             rows, cols = slot[:, :-1], e[:, :-1]
@@ -258,7 +285,6 @@ class SequenceReplay:
             )
             out["valid"] = out["valid"] | ended
             out["ended"] = ended
-        return out
 
     def history(self, tau: Tensor, env: Tensor, length: int) -> dict[str, Tensor]:
         """The ``length`` rows ending at tau as the env's history buffer holds

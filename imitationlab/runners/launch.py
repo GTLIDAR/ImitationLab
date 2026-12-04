@@ -103,7 +103,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="imitationlab train",
         description=__doc__,
-        epilog="Additional arguments are passed to the Isaac Lab trainer.",
+        epilog="Additional arguments are passed to the selected backend's trainer.",
         allow_abbrev=False,
     )
     parser.add_argument(
@@ -140,12 +140,75 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--checkpoint", type=Path, help="Resume using the saved run settings."
     )
+    parser.add_argument(
+        "--backend",
+        choices=("isaaclab", "steel-metal"),
+        help="Simulation backend. New runs default to Steel Metal on macOS and Isaac Lab elsewhere.",
+    )
     args, overrides = parser.parse_known_args(argv)
+    saved = {}
+    if args.checkpoint:
+        with reported_by(parser):
+            try:
+                saved = checkpoint_run_spec(args.checkpoint)
+            except MissingRunConfiguration:
+                pass
+        if saved and args.backend and args.backend != saved.get("backend", "isaaclab"):
+            parser.error("--backend must match the checkpoint to resume training")
+        args.backend = args.backend or saved.get("backend", "isaaclab")
+    args.backend = args.backend or (
+        "steel-metal" if sys.platform == "darwin" else "isaaclab"
+    )
+    if args.backend == "steel-metal":
+        for name in ("policy", "interface", "task"):
+            if name in saved and getattr(args, name) not in (None, saved[name]):
+                parser.error(f"--{name} conflicts with checkpoint")
+        policy = args.policy or saved.get("policy", "supermimic")
+        interface = args.interface or saved.get("interface", "explicit")
+        encoder = args.encoder or (saved.get("encoder") or {}).get("path")
+        if policy == "ppo" or args.task not in (None, DEFAULT_TASK):
+            parser.error("Steel Metal supports G1 with supermimic, diffsr or svg")
+        if interface != "explicit" and not encoder:
+            parser.error(f"--interface {interface} requires --encoder")
+        if encoder and interface == "explicit":
+            parser.error("--encoder requires --interface spectral or fsq")
+        data = args.data or saved.get("data", {}).get("directory")
+        if not data or args.tuning or args.hardware not in ("auto", "off"):
+            parser.error(
+                "Steel Metal requires --data and uses Mac-specific execution sizes"
+            )
+        command = [
+            sys.executable,
+            "-m",
+            "imitationlab.runners.steel_metal",
+            "train",
+            "--data",
+            str(data),
+            "--output",
+            "outputs/training",
+        ]
+        command.extend(("--policy", policy, "--interface", interface))
+        if encoder:
+            command.extend(("--encoder", str(encoder)))
+        if args.checkpoint:
+            command.extend(("--checkpoint", str(resolve_checkpoint(args.checkpoint))))
+        for item in overrides:
+            if item.startswith("agent.logger.log_dir="):
+                command.extend(("--output", item.split("=", 1)[1]))
+            else:
+                command.append(item)
+        if args.dry_run:
+            print(shlex.join(command))
+        else:
+            os.execv(sys.executable, command)
+        return
     with reported_by(parser):
-        _launch(parser, args, overrides)
+        _launch(parser, args, overrides, saved)
 
 
-def _launch(parser: argparse.ArgumentParser, args, overrides: list[str]) -> None:
+def _launch(
+    parser: argparse.ArgumentParser, args, overrides: list[str], saved_spec: dict
+) -> None:
     try:
         overrides = [*data_overrides(args.data), *overrides]
     except (ValueError, KeyError) as exc:
@@ -158,7 +221,7 @@ def _launch(parser: argparse.ArgumentParser, args, overrides: list[str]) -> None
             )
         checkpoint = resolve_checkpoint(args.checkpoint)
         try:
-            spec = checkpoint_run_spec(checkpoint)
+            spec = saved_spec or checkpoint_run_spec(checkpoint)
         except MissingRunConfiguration:
             if args.policy is None or args.data is None:
                 raise

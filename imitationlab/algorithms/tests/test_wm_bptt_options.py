@@ -40,7 +40,7 @@ REFUSED = [
     ({"actor_opt": "sgd"}, "actor_opt"),
     ({"wm_opt": "sgd"}, "wm_opt"),
     ({"wm_opt": "muon", "dynamics_model": "diffsr"}, "wm_opt=muon"),
-    ({"wm_opt": "muon", "wm_weight_decay": 0.01}, "wm_weight_decay"),
+    ({"wm_opt": "muon", "wm_weight_decay": -0.01}, "wm_weight_decay"),
     ({"wm_opt": "muon", "wm_hidden": [64]}, "wm_hidden"),
     ({"actor_opt": "muon", "actor_hidden": [64]}, "actor_hidden"),
     ({"actor_lr_mult": 0.0}, "actor_lr_mult"),

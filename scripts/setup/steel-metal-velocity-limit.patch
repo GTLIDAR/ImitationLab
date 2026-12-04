@@ -1,0 +1,23 @@
+diff --git a/Sources/Assets/MJCF/MJCFBuilder.swift b/Sources/Assets/MJCF/MJCFBuilder.swift
+index 25497ef..81078eb 100644
+--- a/Sources/Assets/MJCF/MJCFBuilder.swift
++++ b/Sources/Assets/MJCF/MJCFBuilder.swift
+@@ -367,7 +367,7 @@ struct MJCFBuilder {
+         let type = a.string("type") ?? "hinge"
+         let known: Set<String> = [
+             "name", "type", "pos", "axis", "range", "limited", "damping", "armature", "stiffness",
+-            "springref", "ref", "class", "frictionloss",
++            "springref", "ref", "class", "frictionloss", "steelVelocityLimit",
+         ]
+         for key in a.unknown(known) { report.ignore(path, key, "joint attribute not read") }
+         let frictionLoss = try a.number("frictionloss") ?? 0
+@@ -387,6 +387,9 @@ struct MJCFBuilder {
+             }
+             dof.passiveDamping = try a.number("damping") ?? 0
+             dof.armature = try a.number("armature") ?? 0
++            if let limit = try a.number("steelVelocityLimit"), limit > 0 {
++                dof.velocityLimit = limit
++            }
+             dof.friction = frictionLoss
+             dof.passiveStiffness = try a.number("stiffness") ?? 0
+             dof.springReference = value(try a.number("springref") ?? 0)

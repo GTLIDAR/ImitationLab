@@ -482,14 +482,12 @@ def test_hang_guard_waits_for_every_row_of_a_group(tmp_path) -> None:
 # ------------------------------------------------- the group's session on exit
 def _alive(pid: int) -> bool:
     """Whether ``pid`` runs (a zombie does not count)."""
-    import os
+    import psutil
 
     try:
-        os.kill(pid, 0)
-        stat = Path(f"/proc/{pid}/stat").read_text()
-    except (ProcessLookupError, OSError):
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
         return False
-    return stat.rsplit(")", 1)[1].split()[0] != "Z"
 
 
 def _wait_for_pid(pid_file: Path, timeout: float = 60.0) -> int:

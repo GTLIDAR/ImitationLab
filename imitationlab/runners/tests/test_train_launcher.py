@@ -25,6 +25,8 @@ def test_select_interface_and_policy(interface, policy, tmp_path):
     command = [
         sys.executable,
         str(LAUNCHER),
+        "--backend",
+        "isaaclab",
         "--dry-run",
         "--interface",
         interface,
@@ -57,7 +59,15 @@ def test_select_interface_and_policy(interface, policy, tmp_path):
 
 def test_latent_interface_requires_encoder():
     result = subprocess.run(
-        [sys.executable, str(LAUNCHER), "--interface", "fsq", "--dry-run"],
+        [
+            sys.executable,
+            str(LAUNCHER),
+            "--backend",
+            "isaaclab",
+            "--interface",
+            "fsq",
+            "--dry-run",
+        ],
         capture_output=True,
         text=True,
     )
@@ -69,7 +79,7 @@ def test_latent_interface_requires_encoder():
 def test_packed_motions_enable_the_compatible_training_defaults(policy, tmp_path):
     user_args = tmp_path / "train.args"
     user_args.write_text("env.data.reference_arrays_dir=/motions\n--num-envs 16\n")
-    command = [sys.executable, str(LAUNCHER), "--dry-run"]
+    command = [sys.executable, str(LAUNCHER), "--backend", "isaaclab", "--dry-run"]
     if policy is not None:
         command.extend(("--policy", policy))
     command.extend(("--args-file", str(user_args)))
@@ -98,6 +108,8 @@ def test_learned_commands_share_learner_defaults_without_explicit_simulator_over
     command = [
         sys.executable,
         str(LAUNCHER),
+        "--backend",
+        "isaaclab",
         "--dry-run",
         "--interface",
         "fsq",

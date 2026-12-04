@@ -298,9 +298,15 @@ class G1ResetSampler:
         if self.focus_q is not None:
             probs = self._mix_focus(probs)
         probs = self._kept(probs)
-        bins = torch.multinomial(
-            probs, count, replacement=True, generator=self.generator
-        )
+        if probs.device.type == "mps" and self.generator is None:
+            # MPS draws from a large categorical slowly; the host draw is exact.
+            bins = torch.multinomial(probs.cpu(), count, replacement=True).to(
+                self.device
+            )
+        else:
+            bins = torch.multinomial(
+                probs, count, replacement=True, generator=self.generator
+            )
         ranks, start, end = self.bins[bins].unbind(-1)
         frame = (
             start
