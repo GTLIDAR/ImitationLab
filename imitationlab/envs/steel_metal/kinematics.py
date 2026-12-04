@@ -15,8 +15,9 @@ from imitationlab.envs.isaaclab.task_model.g1_kinematics import (
 @lru_cache(maxsize=1)
 def _shader():
     wrappers = Path(__file__).with_suffix(".metal")
-    core = wrappers.parents[1] / "isaaclab/task_model/g1_fk.metal"
-    return torch.mps.compile_shader(core.read_text() + wrappers.read_text())
+    include, kernels = wrappers.read_text().split("\n", 1)
+    header = wrappers.parent / include.split('"')[1]
+    return torch.mps.compile_shader(header.read_text() + "\n" + kernels)
 
 
 @torch.library.custom_op("imitationlab::fk", mutates_args=(), device_types="mps")

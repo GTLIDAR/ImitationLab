@@ -880,7 +880,7 @@ class WorldModelLearner(
     def _mlx_world_model(self):
         """``wm.wm_update_backend=mlx``: the compiled update, built from the current model."""
         if self._mlx_wm is None:
-            from imitationlab.algorithms.common.world_model.mlx_dynamics import (  # noqa: PLC0415
+            from imitationlab.algorithms.common.world_model.mlx import (  # noqa: PLC0415
                 HybridWorldModel,
             )
 
@@ -1141,7 +1141,7 @@ class WorldModelLearner(
         wm = self.config.wm
         if wm.ac_update_backend == "mlx":
             if self._mlx_ac is None:
-                from .mlx_actor_critic import MLXActorCritic  # noqa: PLC0415
+                from .mlx import MLXActorCritic  # noqa: PLC0415
 
                 self._mlx_ac = MLXActorCritic(self)
             start = self._imagination_start(

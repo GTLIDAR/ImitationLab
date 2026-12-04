@@ -18,7 +18,7 @@ from imitationlab.envs.isaaclab.task_model.g1_math import (
 from imitationlab.envs.isaaclab.task_model.g1_task import G1TrackingTask
 
 mx = pytest.importorskip("mlx.core")
-from imitationlab.envs.isaaclab.task_model import g1_mlx as m  # noqa: E402
+from imitationlab.envs.isaaclab.task_model.mlx import task as m  # noqa: E402
 
 
 def close(x, y, atol=2e-5):

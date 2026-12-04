@@ -77,6 +77,13 @@ BANK=data/lafan1/raw/g1
 Set `BANK` to your chosen reference directory. Train from scratch, then score
 every clip from frame zero for up to 500 control steps.
 
+The public trainer defaults to `--hardware auto`. On MPS with at least 20 GiB of
+host RAM it selects `m6-24gb`, the 1,024-world Trial 2 recipe. Other devices
+use `small` (128 worlds). The direct Python runner defaults to `off`.
+Explicit flags override profile values, and dotlist overrides take precedence
+over flags. Resuming restores the saved recipe. The `build-steel` task runs
+`scripts/setup/steel_metal/build_steel_metal.sh` with its adjacent patches.
+
 Steel refreshes contacts every two physics substeps by default. Set
 `--contact-refresh-substeps` to 1–4 for training or evaluation. Larger
 intervals reuse contacts and can change tracking. The clean context uses unit
@@ -86,16 +93,8 @@ draws motor offsets in [−0.01, 0.01] radians. Torso COM offsets stay zero.
 
 ```bash
 pixi run -e steel-metal imitationlab train --backend steel-metal --data "$BANK" \
-  --output outputs/steel-g1 --num-envs 1024 --wm-batch-size 512 --imagine-batch 768 \
-  --horizon 20 --seed 42 --critic-epochs 5 --wm-batches-per-iter 4 \
-  --env-steps-per-iter 1.5 --contact-refresh-substeps 2 --compile --overlap-env-step \
-  --frames 20000000 --max-train-seconds 600 --checkpoint-seconds 60 120 300 600 \
-  env.reset_fail_share=0.4 wm.bf16=true wm.actor_residual=true \
-  wm.fit_terminal_transitions=true wm.wm_window=8 wm.log_interval_iters=50 \
-  wm.wm_lr=0.0008 wm.lr_cosine_iters=2400 wm.lr_final_ratio=0.2 \
-  'wm.wm_hidden=[768,768,768]' 'wm.actor_hidden=[768,512,256]' \
-  'wm.critic_hidden=[256,128]' wm.actor_lr_mult=3.0 wm.actor_lr_decay_return=0.75 \
-  wm.actor_lr_decay_by=500 wm.actor_lr_decay_len=250 wm.actor_ema=0.99
+  --output outputs/steel-g1 --hardware m6-24gb --seed 42 \
+  --frames 20000000 --max-train-seconds 600 --checkpoint-seconds 60 120 300 600
 pixi run -e steel-metal imitationlab evaluate --checkpoint outputs/steel-g1 \
   --data "$BANK" --num-envs 40 --steps 500 --output outputs/steel-g1/evaluation.json
 ```
@@ -113,7 +112,7 @@ pixi run -e steel-metal hf download GeorgiaTech/ImitationLab-G1 \
   --revision 0b4b3351f342bf3e8c5c616720c29b39fadbbab2 \
   --include 'supermimic-explicit/final/*' --local-dir outputs/steel-pretrained
 pixi run -e steel-metal imitationlab train --backend steel-metal --data "$BANK" \
-  --init-from outputs/steel-pretrained/supermimic-explicit/final/model.pt \
+  --hardware off --init-from outputs/steel-pretrained/supermimic-explicit/final/model.pt \
   --output outputs/steel-adapted --seed 42 --num-envs 128 --batch-size 256 \
   --horizon 16 --max-train-seconds 180 --checkpoint-seconds 15 45 90 180
 ```
@@ -127,7 +126,7 @@ positions. CSV inputs use URDF forward kinematics for that metric. The
 default learner device is `mps`. Passing `--device cpu` moves the learner and
 task tensors to the CPU while physics continues on Metal.
 
-Two options shorten an iteration and are off by default. `--compile` turns
+The m6-24gb profile enables two options that shorten an iteration. `--compile` turns
 the rollout steps and the functions around them into fused Metal kernels;
 the first iterations wait about ten seconds for the compiler. `--overlap-env-step`
 runs each update while the solver computes a physics step: the world-model

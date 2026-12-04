@@ -33,6 +33,10 @@ The checkpoint SHA-256 is
 
 ## Training from random initialization
 
+Select this M6 recipe with `imitationlab train --backend steel-metal --hardware m6-24gb`.
+The public launcher also selects it with `--hardware auto` on MPS machines with
+at least 20 GiB of host RAM.
+
 The release benchmark used one RTX 4080 with 4,096 training environments. On
 the M6, running the full MLX world-model + MLX actor-critic hotpath (`bf16`,
 custom Metal forward/VJP kinematics, fused `mx.fast.layer_norm`, 1,024 worlds,

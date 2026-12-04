@@ -70,6 +70,8 @@ def test_train_resume_and_evaluate_exported_bundle(
         [
             "train",
             *common,
+            "--hardware",
+            "small",
             "--frames",
             "32",
             "--policy",
@@ -127,12 +129,8 @@ def test_train_resume_and_evaluate_exported_bundle(
         ]
         >= 64
     )
-    assert (
-        json.loads(next((tmp_path / "resume").rglob("run.json")).read_text())[
-            "reset_fail_share"
-        ]
-        == 0.42
-    )
+    resumed = json.loads(next((tmp_path / "resume").rglob("run.json")).read_text())
+    assert resumed["reset_fail_share"] == 0.42 and resumed["profile"] == "small"
     bundle = tmp_path / "bundle"
     main(["export", "--checkpoint", str(checkpoint), "--output", str(bundle)])
     if options:

@@ -64,7 +64,7 @@ namespaces = true
 
 [tool.setuptools.package-data]
 "imitationlab.envs.steel_metal" = ["*.metal"]
-"imitationlab.envs.isaaclab.task_model" = ["*.metal"]
+"imitationlab.envs.isaaclab.task_model.mlx" = ["*.metal"]
 "imitationlab.algorithms" = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 "imitationlab.data_tools" = ["LICENSE"]
 "imitationlab.runners.pipeline.cluster" = ["conf/*.yaml"]

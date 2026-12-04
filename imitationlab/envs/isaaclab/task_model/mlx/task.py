@@ -13,8 +13,8 @@ from imitationlab.envs.isaaclab.task_model.g1_math import (
 )
 from imitationlab.envs.isaaclab.task_model.g1_task import INCREMENT_FLOOR
 
-from .g1_contact import CONTACT_WIDTH, CONTACT_Z, FEET, SLIP_SPEED
-from .g1_mlx_fk import MLXKinematics
+from ..g1_contact import CONTACT_WIDTH, CONTACT_Z, FEET, SLIP_SPEED
+from .fk import MLXKinematics
 
 
 def unpack(state):

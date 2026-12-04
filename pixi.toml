@@ -127,7 +127,7 @@ platforms = ["osx-arm64-macos-14"]
 STEEL_METAL_LIB = "$PIXI_PROJECT_ROOT/.pixi/steel-metal/f005504f95709c20bb6ca2c2c00ac44291e648cd/.build/release/libSteelC.dylib"
 
 [feature.steel-metal.tasks]
-build-steel = "bash scripts/setup/build_steel_metal.sh"
+build-steel = "bash scripts/setup/steel_metal/build_steel_metal.sh"
 test-metal = "pytest -q imitationlab/envs/steel_metal/tests"
 
 [feature.steel-metal.dependencies]

@@ -7,8 +7,9 @@ import mlx.core as mx
 import mlx.nn as nn
 import torch
 
-from . import mlx_dynamics as dyn
-from .muon import MuonAdam
+from . import ops
+from .dynamics import forward
+from ..muon import MuonAdam
 
 
 def _import(tensors):
@@ -33,15 +34,15 @@ def _init(module, optimizer):
         k: mx.array(v.detach().cpu().numpy()) for k, v in module.named_parameters()
     }
     muon, adam = _split(optimizer)
-    state = dyn.optimizer_state(params, muon is not None)
-    dyn.import_moments(state, dict(module.named_parameters()), muon, adam)
+    state = ops.optimizer_state(params, muon is not None)
+    ops.import_moments(state, dict(module.named_parameters()), muon, adam)
     return state
 
 
 def _step(optimizer, clip, value=0):
     muon, adam = _split(optimizer)
     group = adam.param_groups[0]
-    return dyn.make_optimizer_step(
+    return ops.make_optimizer_step(
         group["betas"],
         group["eps"],
         group["weight_decay"],
@@ -72,9 +73,9 @@ def _normalize(obs, norm):
 
 def _network(layers, x, activation):
     for _, wt, bias in layers[:-1]:
-        x = activation(dyn.affine(x, wt, bias))
+        x = activation(ops.affine_precast(x, wt, bias))
     _, wt, bias = layers[-1]
-    return dyn.affine(x, wt, bias)
+    return ops.affine_precast(x, wt, bias)
 
 
 class MLXActorCritic:
@@ -124,14 +125,14 @@ class MLXActorCritic:
         return self._critic_value_prenorm(params, _normalize(x, norm))
 
     def _critic_value_prenorm(self, params, x):
-        layers = dyn.linear_layers(params, self.wm.bf16)
+        layers = ops.precast_params(params, self.wm.bf16)
         return _network(layers, x, self.critic_activation)[..., 0]
 
     def _rollout(self, actor, anorm, critic, cnorm, dp, dn, start, noise):
         state, prop, prev, ctx, rank, frame = start
         wm, t = self.wm, self.task
-        actor_layers = dyn.linear_layers(actor, wm.bf16)
-        dynamics_layers = dyn.linear_layers(dp, wm.bf16)
+        actor_layers = ops.precast_params(actor, wm.bf16)
+        dynamics_layers = ops.precast_params(dp, wm.bf16)
         H = wm.horizon
         window = t.reference_window(rank, frame, H)
         ref = {k: v[:, 0] for k, v in window.items()}
@@ -147,9 +148,7 @@ class MLXActorCritic:
             a = _network(actor_layers, _normalize(obs, anorm), self.actor_activation)
             if wm.actor_residual:
                 a = a + t.reference_setpoint(obs)
-            out = dyn.forward_with_layers(
-                dp, dn, t.wm_input(state, a, ctx), dynamics_layers
-            )
+            out = forward(dp, dn, t.wm_input(state, a, ctx), layers=dynamics_layers)
             state = t.structured_integrate(state, out)
             cont = ~t.clip_end(ref)
             ref = {k: v[:, j + 1] for k, v in window.items()}
@@ -190,7 +189,7 @@ class MLXActorCritic:
         flat = cobs.reshape(-1, D)
         finite = mx.isfinite(flat).all(axis=-1)
         safe_flat = mx.where(finite[:, None], flat, 0.0)
-        norm = dyn._update_norm(norm, safe_flat, finite, mx.array(True))
+        norm = ops.update_norm(norm, safe_flat, finite, mx.array(True))
         values = self._value(critic, norm, flat).reshape(B, T)
         nxt = values[:, -1]
         targets = []
@@ -252,7 +251,7 @@ class MLXActorCritic:
             dp = _import(dict(dynamics.named_parameters()))
             dn = {
                 k: _import(dict(getattr(dynamics, k).named_buffers()))
-                for k in dyn.NORM_EPS
+                for k in ops.NORM_EPS
             }
         else:
             dp, dn = hybrid.state["params"], hybrid.state["norms"]
@@ -338,5 +337,5 @@ class MLXActorCritic:
             (self.actor_state, self.actor, self.ao),
             (self.critic_state, self.critic, self.co),
         ):
-            dyn.export_moments(state, dict(model.named_parameters()), *_split(opt))
+            ops.export_moments(state, dict(model.named_parameters()), *_split(opt))
         self._published.record()

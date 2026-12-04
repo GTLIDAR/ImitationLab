@@ -125,7 +125,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--task", help=f"Task ID (default: {DEFAULT_TASK}).")
     parser.add_argument(
         "--hardware",
-        choices=("auto", "off", "small", "standard", "large", "xlarge"),
+        choices=("auto", "off", "small", "standard", "large", "xlarge", "m6-24gb"),
         default="auto",
         help="Choose execution sizes from local resources (default: auto); off keeps recipe sizes.",
     )
@@ -160,48 +160,16 @@ def main(argv: list[str] | None = None) -> None:
         "steel-metal" if sys.platform == "darwin" else "isaaclab"
     )
     if args.backend == "steel-metal":
-        for name in ("policy", "interface", "task"):
-            if name in saved and getattr(args, name) not in (None, saved[name]):
-                parser.error(f"--{name} conflicts with checkpoint")
-        policy = args.policy or saved.get("policy", "supermimic")
-        interface = args.interface or saved.get("interface", "explicit")
-        encoder = args.encoder or (saved.get("encoder") or {}).get("path")
-        if policy == "ppo" or args.task not in (None, DEFAULT_TASK):
-            parser.error("Steel Metal supports G1 with supermimic, diffsr or svg")
-        if interface != "explicit" and not encoder:
-            parser.error(f"--interface {interface} requires --encoder")
-        if encoder and interface == "explicit":
-            parser.error("--encoder requires --interface spectral or fsq")
-        data = args.data or saved.get("data", {}).get("directory")
-        if not data or args.tuning or args.hardware not in ("auto", "off"):
-            parser.error(
-                "Steel Metal requires --data and uses Mac-specific execution sizes"
-            )
-        command = [
-            sys.executable,
-            "-m",
-            "imitationlab.runners.steel_metal",
-            "train",
-            "--data",
-            str(data),
-            "--output",
-            "outputs/training",
-        ]
-        command.extend(("--policy", policy, "--interface", interface))
-        if encoder:
-            command.extend(("--encoder", str(encoder)))
-        if args.checkpoint:
-            command.extend(("--checkpoint", str(resolve_checkpoint(args.checkpoint))))
-        for item in overrides:
-            if item.startswith("agent.logger.log_dir="):
-                command.extend(("--output", item.split("=", 1)[1]))
-            else:
-                command.append(item)
+        from .steel_metal import build_launch_command
+
+        command = build_launch_command(parser, args, overrides, saved)
         if args.dry_run:
             print(shlex.join(command))
         else:
             os.execv(sys.executable, command)
         return
+    if args.hardware == "m6-24gb":
+        parser.error("m6-24gb requires --backend steel-metal")
     with reported_by(parser):
         _launch(parser, args, overrides, saved)
 

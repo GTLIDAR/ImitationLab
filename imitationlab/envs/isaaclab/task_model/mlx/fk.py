@@ -4,7 +4,7 @@ from pathlib import Path
 
 import mlx.core as mx
 
-from .g1_kinematics import G1_TRACKED_BODY_NAMES, G1Kinematics
+from ..g1_kinematics import G1_TRACKED_BODY_NAMES, G1Kinematics
 
 
 class MLXKinematics:

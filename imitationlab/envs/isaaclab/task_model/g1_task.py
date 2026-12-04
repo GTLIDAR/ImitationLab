@@ -597,7 +597,7 @@ class G1TrackingTask:
 
     def mlx_task(self):
         """Bind immutable bank storage once; a table replacement returns a new binding."""
-        from .g1_mlx import G1MLXTask
+        from .mlx import G1MLXTask
 
         if self.goal_mode != "explicit":
             raise ValueError("MLX imagined task requires explicit G1 goals")
@@ -606,7 +606,7 @@ class G1TrackingTask:
 
     def mlx_world_model_math(self):
         """``wm.wm_update_backend=mlx``: this task's world-model state math in MLX."""
-        from imitationlab.envs.isaaclab.task_model.g1_mlx import G1WorldModelMath  # noqa: PLC0415
+        from imitationlab.envs.isaaclab.task_model.mlx import G1WorldModelMath  # noqa: PLC0415
 
         if self._drift_weight is None:
             raise ValueError("wm.wm_update_backend=mlx needs wm.wm_structured.")

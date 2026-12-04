@@ -616,7 +616,7 @@ def test_explicit_matched_window_is_the_explicit_goal_regrouped(tmp_path, frame_
 def test_state_math_matches_pytorch():
     mx = pytest.importorskip("mlx.core")
     from imitationlab.envs.isaaclab.task_model import g1_math
-    from imitationlab.envs.isaaclab.task_model.g1_mlx import G1WorldModelMath
+    from imitationlab.envs.isaaclab.task_model.mlx import G1WorldModelMath
 
     task = G1WorldModelMath()
     a, b = torch.randn(2, 64, 71, generator=torch.Generator().manual_seed(1))

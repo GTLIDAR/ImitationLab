@@ -1,3 +1,4 @@
+#include "../isaaclab/task_model/mlx/g1_fk.metal"
 kernel void fk(device float *out, device const float *input, device const float *offsets,
                device const int *topology, constant int &links, constant int &joints,
                constant uint &count, uint sample [[thread_position_in_grid]]) {

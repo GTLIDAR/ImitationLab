@@ -9,13 +9,13 @@ from torch import nn
 
 mx = pytest.importorskip("mlx.core")
 
-from imitationlab.algorithms.common.world_model import mlx_dynamics  # noqa: E402
+from imitationlab.algorithms.common.world_model.mlx import dynamics as mlx_dynamics  # noqa: E402
 from imitationlab.algorithms.common.world_model.muon import MuonAdam  # noqa: E402
 from imitationlab.algorithms.common.world_model.networks import DynamicsModel  # noqa: E402
 from imitationlab.algorithms.common.world_model.replay import rollout_mask  # noqa: E402
 from imitationlab.envs.isaaclab.task_model import g1_math  # noqa: E402
 from imitationlab.envs.isaaclab.task_model.g1_task import INCREMENT_FLOOR  # noqa: E402
-from imitationlab.envs.isaaclab.task_model.g1_mlx import G1WorldModelMath  # noqa: E402
+from imitationlab.envs.isaaclab.task_model.mlx import G1WorldModelMath  # noqa: E402
 
 WEIGHT = g1_math.drift_weight(4)
 

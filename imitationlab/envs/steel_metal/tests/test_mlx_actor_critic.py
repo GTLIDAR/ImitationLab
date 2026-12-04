@@ -90,7 +90,7 @@ def test_update_and_native_resume(
     agent.load_model(str(initial))
     agent.actor.obs_norm.mean.add_(0.125)
     agent.config.wm.ac_update_backend = "mlx"
-    from imitationlab.algorithms.common.world_model.mlx_actor_critic import (
+    from imitationlab.algorithms.common.world_model.mlx.actor_critic import (
         MLXActorCritic,
     )
 
@@ -183,7 +183,9 @@ def test_nonfinite_gradient_skips_weights_and_moments(make_learner):
 
 
 def test_shared_dynamics_publish_at_checkpoint(make_learner, monkeypatch):
-    from imitationlab.algorithms.common.world_model import mlx_actor_critic
+    from imitationlab.algorithms.common.world_model.mlx import (
+        actor_critic as mlx_actor_critic,
+    )
     from imitationlab.envs.steel_metal.tests.test_mlx_world_model import _window
 
     agent = make_learner(True, "adam", False)
@@ -210,7 +212,7 @@ def test_shared_dynamics_publish_at_checkpoint(make_learner, monkeypatch):
 
 
 def test_elu_forward_and_gradient_match_torch():
-    from imitationlab.algorithms.common.world_model.mlx_actor_critic import _activation
+    from imitationlab.algorithms.common.world_model.mlx.actor_critic import _activation
 
     x = torch.tensor([-1000.0, -1.0, 0.0, 1.0, 90.0, 1000.0], requires_grad=True)
     expected = torch.nn.functional.elu(x)
@@ -282,7 +284,7 @@ def test_native_wm_eval_matches_published_model(make_learner, monkeypatch):
 
 @pytest.mark.parametrize("bf16", [False, True])
 def test_prenormalized_critic_fit_matches_minibatch_normalization(make_learner, bf16):
-    from imitationlab.algorithms.common.world_model.mlx_actor_critic import (
+    from imitationlab.algorithms.common.world_model.mlx.actor_critic import (
         MLXActorCritic,
     )
     from mlx.utils import tree_flatten
@@ -317,7 +319,7 @@ def test_prenormalized_critic_fit_matches_minibatch_normalization(make_learner, 
 
 
 def test_nonfinite_imagined_obs_does_not_poison_critic_norm(make_learner):
-    from imitationlab.algorithms.common.world_model.mlx_actor_critic import (
+    from imitationlab.algorithms.common.world_model.mlx.actor_critic import (
         MLXActorCritic,
     )
 
