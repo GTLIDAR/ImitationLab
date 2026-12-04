@@ -7,6 +7,10 @@ reaching **38/40 clips, 23.4 mm** in ten minutes with compiled MLX world-model
 and actor-critic updates) and after 45.7 seconds of fine-tuning the released
 BONES-SEED policy (38/40 clips, 21.8 mm).
 
+![Apple M6 Steel Metal + MLX learning curves compared with RTX 4080, H100, and H200](steel-metal-g1/learning-curves.svg)
+
+![3D STL rollout rendering of the 10-minute Apple M6 policy tracking LAFAN1 motions](steel-metal-g1/g1-m6-rollout.png)
+
 ## Fine-tuning on LAFAN1
 
 | Mac training seconds | Environment frames | Successful clips | MPJPE-L (mm) |
