@@ -67,6 +67,23 @@ ten-minute checkpoint tracked 38/40 clips (95.0%) at 23.40 mm mean MPJPE-L
 checkpoint: `8e366dd9df09c1432cfdb7991f412077d5232d44021c4c300884ceeb80d1d38e`;
 2-minute checkpoint: `cb28d0044c97c32a679827af78fcb18e2153e676b26b2841f156e8cb797f495d`).
 
+### Zero-shot CPU MuJoCo sim2sim transfer
+
+Evaluated zero-shot in CPU MuJoCo 3.3.0 (`implicitfast`, `pyramidal` cone,
+5 ms substeps × 4 = 50 Hz, exact `MIMIC_ACTUATORS` PD drives, same 40-clip
+deterministic frame-0 protocol), the 10-minute Steel Metal + MLX checkpoint
+transfers with a **+0.64 mm** mean local pose error gap:
+
+| Simulator | Successful clips | MPJPE-L mean | MPJPE-L median | MPJPE-L min |
+| --- | ---: | ---: | ---: | ---: |
+| Steel Metal (training sim) | 38/40 (95.0%) | 23.40 mm | 18.54 mm | 11.85 mm |
+| CPU MuJoCo 3.3.0 (zero-shot) | **36/40 (90.0%)** | **24.04 mm** | **19.37 mm** | **12.83 mm** |
+
+All 8/8 LAFAN1 dance clips pass (`500/500`, `15.17–23.30 mm` MPJPE-L). Only
+`fallAndGetUp1_subject1` (`395/500`), `fightAndSports1_subject1` (`325/500`),
+and two near-completions (`fallAndGetUp1_subject4` at `492/500`,
+`fallAndGetUp1_subject5` at `489/500`) terminated early.
+
 The earlier 1-step MLX world-model-only run (`[256, 256, 128]` actor,
 `[512, 512, 512]` WM, `H=8`, `critic_epochs=1`, `--contact-refresh-substeps 4`)
 collected 2,103,296 frames by 300.1 seconds and 4,021,248 frames in 3,864

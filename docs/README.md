@@ -8,7 +8,7 @@ order; the [project README](../README.md) has the short version.
 
 | Guide | Contents |
 | --- | --- |
-| [Setup](setup.md) | Pixi environments, Isaac Lab, and the optional official SuperMimic runner |
+| [Setup](setup.md) | Pixi environments, Isaac Lab, Apple Silicon Steel Metal + MLX, and the optional official SuperMimic runner |
 | [Motion data](../data/README.md) | LAFAN1 and BONES-SEED preparation and packed reference banks |
 | [Training and evaluation](training.md) | Commands, policy learners, command interfaces, checkpoints, export, and learning-speed measurements |
 | [Hardware selection](hardware.md) | Automatic execution sizes and local throughput tuning |
@@ -32,6 +32,7 @@ and limits.
 | Report | Contents |
 | --- | --- |
 | [G1 release check, four GPU tiers](benchmarks/g1-release-check.md) | All 24 learner/interface/dataset cases on an RTX 4080, RTX PRO 6000, H100 and H200, with full-bank BONES-SEED evaluation |
+| [G1 tracking on Apple M6 (Steel Metal + MLX)](benchmarks/steel-metal-g1.md) | From-scratch training, fine-tuning, and zero-shot CPU MuJoCo sim2sim transfer on Apple silicon |
 | [G1 learning speed, 30-minute runs](benchmarks/g1-learning-speed-30min.md) | The earlier H100 study of the same 24 cases, with the first-release encoder window for latent policies |
 | [Hardware selection: local verification](benchmarks/hardware-selection-verification.md) | Dated record of the automatic-sizing and `tune` checks on one workstation |
 | [PPO tuning](benchmarks/ppo-tuning.md) | Stronger PPO recipes against the published PPO default |

@@ -9,6 +9,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](pixi.toml)
 [![Isaac Lab](https://img.shields.io/badge/simulator-Isaac%20Lab%20%C2%B7%20Newton%2FMJWarp-76b900.svg)](docs/setup.md)
+[![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-Steel%20Metal%20%C2%B7%20MLX-0071e3.svg)](docs/benchmarks/steel-metal-g1.md)
 
 [Quick start](#quick-start) ·
 [Results](#results) ·
@@ -24,10 +25,11 @@
 </picture>
 
 ImitationLab is a research codebase for humanoid motion tracking in
-[Isaac Lab](https://github.com/isaac-sim/IsaacLab) with the Newton/MJWarp
-physics backend. One task, four policy learners, and three ways to feed the
-reference motion to the policy share a single command-line tool, so learners
-and interfaces can be compared on equal terms.
+[Isaac Lab](https://github.com/isaac-sim/IsaacLab) (Newton/MJWarp on NVIDIA
+GPUs) and **Steel Metal + MLX** (on Apple silicon Macs). One task, four policy
+learners, and three ways to feed the reference motion to the policy share a
+single command-line tool, so learners and interfaces can be compared on equal
+terms.
 
 ## Highlights
 
@@ -40,9 +42,15 @@ and interfaces can be compared on equal terms.
 - **Explicit or latent commands.** Feed the policy future reference frames
   directly, or a frozen skill encoder's latent. Latent policies read only the
   reference motion, so they need an IMU but no position estimate on the robot.
-- **Sizes itself to the GPU.** The same command trains on a 16 GB RTX 4080
-  and on an H200; execution sizes are chosen from the GPU, host memory and
+- **Sizes itself to the GPU.** The same command trains on a 16 GB RTX 4080,
+  an H200, and Apple silicon Macs (`--hardware auto` selects `m6-24gb` or
+  `small` on macOS); execution sizes are chosen from the GPU, host memory and
   motion bank.
+- **Runs natively on Apple silicon.** On an Apple M6 (24 GiB), Steel Metal
+  physics and compiled MLX world-model + actor-critic updates reach 37/40
+  (92.5%, 27.5 mm) in 5 minutes and 38/40 (95.0%, 23.4 mm) in 10 minutes from
+  scratch on LAFAN1, transferring zero-shot to CPU MuJoCo 3.3.0 at 36/40
+  (24.0 mm). See [G1 tracking on Apple M6](docs/benchmarks/steel-metal-g1.md).
 - **Reproducible.** Locked Pixi environments, versioned recipes, and
   checkpoints that record their task, learner, interface, data identity,
   encoder weights and seed.
@@ -182,6 +190,9 @@ on every tier. See the
 
 **Further reports.**
 
+- [G1 tracking on Apple M6 (Steel Metal + MLX)](docs/benchmarks/steel-metal-g1.md):
+  from-scratch training, fine-tuning, and zero-shot CPU MuJoCo sim2sim transfer
+  on Apple silicon.
 - [PPO tuning](docs/benchmarks/ppo-tuning.md): three stronger PPO recipes did
   not improve tracking reliably, so the PPO default is unchanged.
 - [SVG tuning](docs/benchmarks/svg-tuning.md): no SVG recipe improved tracking
@@ -206,7 +217,7 @@ weights or other results trained on it.
 
 | Guide | Contents |
 | --- | --- |
-| [Setup](docs/setup.md) | Pixi environments, Isaac Lab, and the optional official SuperMimic runner |
+| [Setup](docs/setup.md) | Pixi environments, Isaac Lab, Apple Silicon Steel Metal + MLX, and the optional official SuperMimic runner |
 | [Motion data](data/README.md) | LAFAN1 and BONES-SEED preparation and packed reference banks |
 | [Training and evaluation](docs/training.md) | Commands, learners, interfaces, checkpoints, export, and benchmarks |
 | [Hardware selection](docs/hardware.md) | Automatic execution sizes and local throughput tuning |
@@ -220,7 +231,8 @@ The [documentation index](docs/README.md) lists every guide and report.
 | --- | --- |
 | [imitationlab/algorithms](imitationlab/algorithms) | Policy learners and shared learner components |
 | [imitationlab/encoders](imitationlab/encoders) | Spectral skill command encoders (FSQ and continuous) |
-| [imitationlab/envs/isaaclab](imitationlab/envs/isaaclab) | The G1 task, simulator adapters, task math, and robot assets |
+| [imitationlab/envs/isaaclab](imitationlab/envs/isaaclab) | The G1 task, simulator adapters, task math (PyTorch and MLX/Metal FK), and robot assets |
+| [imitationlab/envs/steel_metal](imitationlab/envs/steel_metal) | Steel Metal G1 physics backend, mapped references, and evaluation probe for Apple silicon |
 | [imitationlab/data_tools](imitationlab/data_tools) | Dataset conversion, validation, and packed reference banks |
 | [imitationlab/runners](imitationlab/runners) | Launch, training, hardware sizing, benchmarks, and cluster submission |
 | [imitationlab/evaluation](imitationlab/evaluation) | Checkpoint rollouts, metrics, and export |

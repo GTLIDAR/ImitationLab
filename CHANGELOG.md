@@ -5,8 +5,26 @@ Notable changes to ImitationLab are recorded in this file. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-04
+
 ### Added
 
+- Apple Silicon (`osx-arm64`) training and evaluation backend for
+  `imitation-g1-v1` using **Steel Metal** physics and **MLX** world-model,
+  pathwise actor-critic, and custom Metal forward+VJP kinematics:
+  - `imitationlab/algorithms/common/world_model/mlx/` (`ops.py`, `dynamics.py`,
+    `actor_critic.py`)
+  - `imitationlab/envs/isaaclab/task_model/mlx/` (`g1_fk.metal`, `fk.py`,
+    `task.py`)
+  - `imitationlab/envs/steel_metal/` (physics, G1 env, mapped references,
+    kinematics, evaluation probe)
+  - `imitationlab/runners/steel_metal/` (`cli.py`, `config.py`, `evaluate.py`,
+    `profiles.py`, `train.py`) with `--hardware auto|off|small|m6-24gb`
+  - `scripts/setup/steel_metal/` (build script and Steel Metal patches)
+- On Apple M6 (24 GiB), `imitationlab train --hardware m6-24gb` reaches 37/40
+  (92.5%, 27.5 mm) in 5 minutes and 38/40 (95.0%, 23.4 mm) in 10 minutes from
+  scratch on LAFAN1, transferring zero-shot to CPU MuJoCo 3.3.0 at 36/40
+  (90.0%, 24.04 mm). See `docs/benchmarks/steel-metal-g1.md`.
 - `env.reward_heading_velocity`, off by default: the `imitation-g1-v1`
   tracking reward compares body velocities with reference velocities turned by
   the same heading offset as the re-anchored pose targets, as upstream
