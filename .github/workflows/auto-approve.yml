@@ -1,0 +1,44 @@
+name: Auto Approve
+
+on:
+  workflow_run:
+    workflows: ["Checks"]
+    types: [completed]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  approve:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Approve trusted-author PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          PR_JSON=$(gh api "repos/${REPO}/commits/${HEAD_SHA}/pulls" --jq '[.[] | select(.state == "open" and .draft == false)] | .[0] // empty')
+          if [ -z "$PR_JSON" ]; then
+            echo "No open non-draft PR found for ${HEAD_SHA}."
+            exit 0
+          fi
+
+          PR_NUM=$(printf '%s' "$PR_JSON" | jq -r '.number')
+          PR_AUTHOR=$(printf '%s' "$PR_JSON" | jq -r '.user.login')
+
+          case "$PR_AUTHOR" in
+            fei-yang-wu)
+              echo "Approving PR #${PR_NUM} by trusted author ${PR_AUTHOR} (${HEAD_SHA})."
+              gh pr review "$PR_NUM" --repo "$REPO" --approve --body "Checks passed."
+              ;;
+            *)
+              echo "Skipping PR #${PR_NUM}: author '${PR_AUTHOR}' is not in trusted list."
+              ;;
+          esac
