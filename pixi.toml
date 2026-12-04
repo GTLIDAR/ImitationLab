@@ -11,7 +11,7 @@ platforms = [
     { name = "linux-64-glibc-2-35", platform = "linux-64", glibc = "2.35" },
 ]
 requires-pixi = ">=0.83"
-version = "0.1.1"
+version = "0.2.0"
 
 [tasks]
 lint = "ruff check ."
