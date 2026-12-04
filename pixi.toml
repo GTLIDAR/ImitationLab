@@ -7,7 +7,7 @@ name = "ImitationLab"
 # through the base-platform and static features below.
 platforms = [
     "linux-64",
-    { name = "osx-arm64-macos-14", subdir = "osx-arm64", macos = "14.0" },
+    { name = "osx-arm64-macos-14", platform = "osx-arm64", macos = "14.0" },
     { name = "linux-64-glibc-2-35", platform = "linux-64", glibc = "2.35" },
 ]
 requires-pixi = ">=0.83"
