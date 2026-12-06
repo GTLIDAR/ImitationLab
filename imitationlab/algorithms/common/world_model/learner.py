@@ -45,7 +45,6 @@ from imitationlab.algorithms.common.world_model.config import (
     validate_options,
     validate_residual,
 )
-from imitationlab.algorithms.diffsr.training import build_dynamics, dynamics_loss
 from imitationlab.algorithms.common.world_model.muon import (
     MuonAdam,
     restore_legacy_mlx_moments,
@@ -56,8 +55,6 @@ from imitationlab.algorithms.common.world_model.networks import (
     RunningNorm,
     build_actor,
 )
-from imitationlab.algorithms.svg.rebar import CorrectionAverage
-from imitationlab.algorithms.svg.rollout import RealWindowUpdates
 from imitationlab.algorithms.common.world_model.replay import (
     SequenceReplay,
     rollout_mask,
@@ -88,10 +85,6 @@ from imitationlab.runners.algorithm_runtime import (
 from imitationlab.runners.metrics import TrainingMetadata
 from imitationlab.algorithms.common.returns import lambda_returns
 from imitationlab.algorithms.common.world_model.metrics import DEVICE_COUNTS
-from imitationlab.algorithms.supermimic.rollout import ImaginedRollouts
-from imitationlab.algorithms.supermimic.rollout import (
-    score_function_surrogate as score_function_surrogate,
-)
 
 ARCH_TAG = "wmbptt-v1"
 RESUME_MATCH: dict[str, Any] = {
@@ -288,9 +281,7 @@ def deployed_policy(
     return policy
 
 
-class WorldModelLearner(
-    ImaginedRollouts, RealWindowUpdates, AlgorithmRuntime[WMBPTTTrainerConfig]
-):
+class WorldModelLearner(AlgorithmRuntime[WMBPTTTrainerConfig]):
     """Replay, dynamics fitting, and actor-critic optimization shared by world-model learners."""
 
     # Options start off; ``__init__`` and ``_construct_policy`` switch them on.
@@ -375,12 +366,17 @@ class WorldModelLearner(
             wm.actor_lr_decay_len,
             wm.actor_lr_decay_by,
         )
-        self._rebar = (
-            CorrectionAverage(wm.rebar_ema_rate, wm.rebar_norm_cap)
-            if wm.actor_estimator == "rebar"
-            else None
-        )
+        self._rebar = self._build_rebar(wm)
         super().__init__(env=env, config=config, logger=logger, **kwargs)
+
+    def _build_rebar(self, wm: Any) -> Any:
+        if wm.actor_estimator == "rebar":
+            msg = (
+                "wm.actor_estimator='rebar' requires a learner with real-window "
+                "REBAR support (SVG or WMBPTT)."
+            )
+            raise NotImplementedError(msg)
+        return None
 
     # ------------------------------------------------------------ construction
     def _construct_policy(self) -> TensorDictModule:
@@ -441,10 +437,20 @@ class WorldModelLearner(
                 wm.wm_hidden,
                 structured=self._structured,
             )
-        if wm.dynamics_model != "diffsr":
-            msg = f"wm.dynamics_model must be 'mlp' or 'diffsr', got {wm.dynamics_model!r}."
-            raise ValueError(msg)
-        return build_dynamics(t, wm)
+        msg = (
+            f"Unsupported wm.dynamics_model={wm.dynamics_model!r} for "
+            f"{type(self).__name__}. Use DiffSR or WMBPTT for 'diffsr'."
+        )
+        raise ValueError(msg)
+
+    def _extra_dynamics_loss(
+        self,
+        loss: Tensor,
+        win: dict[str, Tensor],
+        k: int,
+        metrics: dict[str, list],
+    ) -> Tensor:
+        return loss
 
     def _dynamics_parameters(self) -> list[nn.Parameter]:
         return [p for p in self.dynamics.parameters() if p.requires_grad]
@@ -931,10 +937,7 @@ class WorldModelLearner(
             errs, mask = self._wm_rollout(win, k, grad=True)
             per = (errs / scale).square().mean(-1)  # (B, k)
             loss = (per * mask).sum() / mask[:, 0].sum().clamp_min(1.0)
-            if wm.dynamics_model == "diffsr":
-                loss = dynamics_loss(
-                    loss, win, k, self.dynamics, self.task, wm, metrics
-                )
+            loss = self._extra_dynamics_loss(loss, win, k, metrics)
             self.wm_optim.zero_grad(set_to_none=True)
             loss.backward()
             gn = nn.utils.clip_grad_norm_(
@@ -1129,13 +1132,33 @@ class WorldModelLearner(
         )
 
     def _actor_rollout(self) -> dict[str, Tensor]:
-        """Select the rollout from a historical WMBPTT configuration."""
-        wm = self.config.wm
-        if wm.actor_source == "real":
-            return self._real_rollout(wm.imagine_batch, grad=True)
-        return self._imagine(
-            wm.imagine_batch, grad=True, start_perturb=wm.imag_start_perturb
+        """Run the actor rollout for this learner."""
+        msg = (
+            f"{type(self).__name__} does not implement actor_source="
+            f"{self.config.wm.actor_source!r}. Use SuperMimic, SVG, DiffSR, or WMBPTT."
         )
+        raise NotImplementedError(msg)
+
+    def _critic_real_rollout(self) -> dict[str, Tensor]:
+        msg = (
+            f"{type(self).__name__} does not implement critic_source='real'. "
+            "Use SVG or WMBPTT."
+        )
+        raise NotImplementedError(msg)
+
+    def _critic_imagined_rollout(self) -> dict[str, Tensor]:
+        msg = (
+            f"{type(self).__name__} does not implement critic_source='imagined'. "
+            "Use SuperMimic, DiffSR, or WMBPTT."
+        )
+        raise NotImplementedError(msg)
+
+    def _rebar_gradient(self, metrics: dict[str, list]) -> dict[str, Tensor]:
+        msg = (
+            f"{type(self).__name__} does not implement REBAR gradients. "
+            "Use SVG or WMBPTT."
+        )
+        raise NotImplementedError(msg)
 
     def _update_actor_critic(self, metrics: dict[str, list]) -> None:
         wm = self.config.wm
@@ -1208,14 +1231,10 @@ class WorldModelLearner(
             if wm.critic_fit and self._iteration % max(1, wm.critic_update_every) == 0:
                 if wm.critic_source == "real":
                     # The recorded states, not the actor's re-simulated ones.
-                    self._update_critic_real(
-                        self._real_rollout(wm.imagine_batch, grad=False), metrics
-                    )
+                    self._update_critic_real(self._critic_real_rollout(), metrics)
                 else:
                     self._update_critic(
-                        self._imagine(wm.imagine_batch, grad=False)
-                        if real_actor
-                        else out,
+                        self._critic_imagined_rollout() if real_actor else out,
                         metrics,
                     )
         finally:
@@ -1899,7 +1918,3 @@ class WorldModelLearner(
         if frames is not None:
             self._resume_frame_offset = int(frames)
         self._restore_train_clock(data)
-
-
-# Historical task registrations instantiate this configurable learner by name.
-WMBPTT = WorldModelLearner

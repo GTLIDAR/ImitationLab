@@ -22,7 +22,7 @@ import torch
 import wm_bptt_harness as harness
 from torch import Tensor
 
-from imitationlab.algorithms.common.world_model.learner import WMBPTT
+from imitationlab.algorithms import WMBPTT
 from imitationlab.algorithms.common.world_model.config import (
     WMBPTTConfig,
     WMBPTTTrainerConfig,

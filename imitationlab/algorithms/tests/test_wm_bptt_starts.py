@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from imitationlab.algorithms.common.world_model.learner import WMBPTT
+from imitationlab.algorithms import WMBPTT
 from imitationlab.algorithms.common.world_model.config import WMBPTTConfig
 from imitationlab.algorithms.common.world_model.replay import SequenceReplay
 

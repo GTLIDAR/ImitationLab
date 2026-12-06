@@ -26,7 +26,7 @@ from imitationlab.envs.isaaclab.task_model.g1_math import (
     joint_limits,
 )
 
-from imitationlab.algorithms.common.world_model.learner import WMBPTT
+from imitationlab.algorithms import WMBPTT
 from imitationlab.algorithms.common.world_model.config import (
     WMBPTTConfig,
     WMBPTTTrainerConfig,
