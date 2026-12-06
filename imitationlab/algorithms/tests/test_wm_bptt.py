@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from imitationlab.algorithms.common.returns import lambda_returns
-from imitationlab.algorithms.common.world_model.learner import score_function_surrogate
+from imitationlab.algorithms.supermimic.rollout import score_function_surrogate
 from imitationlab.algorithms.svg.rollout import real_window_masks, real_window_targets
 from imitationlab.algorithms.diffsr.dynamics import DiffSRDynamics
 from imitationlab.algorithms.common.world_model.networks import (

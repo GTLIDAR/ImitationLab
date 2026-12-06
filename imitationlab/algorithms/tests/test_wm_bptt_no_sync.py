@@ -23,7 +23,8 @@ import torch
 import wm_bptt_harness as harness
 from torch import Tensor, nn
 
-from imitationlab.algorithms.common.world_model.learner import DEVICE_COUNTS, WMBPTT
+from imitationlab.algorithms import WMBPTT
+from imitationlab.algorithms.common.world_model.learner import DEVICE_COUNTS
 from imitationlab.algorithms.common.world_model.config import WMBPTTConfig
 from imitationlab.algorithms.common.world_model.muon import MuonAdam
 from imitationlab.algorithms.common.world_model.networks import RunningNorm

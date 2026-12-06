@@ -8,7 +8,7 @@ _EXPORTS = {
     "SuperMimic": ".supermimic",
     "SVG": ".svg",
     "DiffSR": ".diffsr",
-    "WMBPTT": ".common.world_model.learner",
+    "WMBPTT": ".world_model",
     "WMBPTTTrainerConfig": ".common.world_model.config",
 }
 

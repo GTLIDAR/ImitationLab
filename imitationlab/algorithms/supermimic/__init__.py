@@ -4,7 +4,7 @@ from importlib import import_module
 
 _EXPORTS = {
     "SuperMimic": ".learner",
-    "WMBPTT": "imitationlab.algorithms.common.world_model.learner",
+    "WMBPTT": "imitationlab.algorithms.world_model",
     "WMBPTTConfig": "imitationlab.algorithms.common.world_model.config",
     "WMBPTTTrainerConfig": "imitationlab.algorithms.common.world_model.config",
     "WorldModelTask": "imitationlab.algorithms.common.world_model.task",
