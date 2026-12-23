@@ -354,18 +354,11 @@ def train(
     args_cli: argparse.Namespace,
 ) -> None:
     """Train an ImitationLab agent inside an already-selected simulation lifecycle."""
-    # The environment's declared command interface is the authority on every
-    # command input key and on whether the actor consumes a latent. Binding the
-    # agent to it makes the historical env/agent mismatch impossible rather than
-    # validated after the fact; `sync_input_keys` runs as part of the binding.
-    from imitationlab.envs.isaaclab.tasks.manager_based.imitation.command_interface import (
-        bind_command_interface,
-    )
+    # A declared command interface is the authority on every command input key;
+    # binding the agent here prevents an env/agent mismatch.
+    from imitationlab.runners.env_binding import bind_env_config
 
-    if bind_command_interface(agent_cfg, env_cfg) is None:
-        sync_input_keys = getattr(agent_cfg, "sync_input_keys", None)
-        if callable(sync_input_keys):
-            sync_input_keys()
+    bind_env_config(agent_cfg, env_cfg)
 
     # randomly sample a seed if seed = -1
     if args_cli.seed == -1:
@@ -522,7 +515,7 @@ def train(
     # set the IO descriptors export flag if requested
     if isinstance(env_cfg, ManagerBasedRLEnvCfg):
         env_cfg.export_io_descriptors = args_cli.export_io_descriptors
-    else:
+    elif args_cli.export_io_descriptors:
         logger.warning(
             "IO descriptors are only supported for manager based RL environments. No IO descriptors will be exported."
         )

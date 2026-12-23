@@ -1,6 +1,6 @@
 """Run a tracking TaskCfg with Isaac Lab's native MDP2 lifecycle."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager, nullcontext
 from functools import partial
 from itertools import groupby
@@ -8,9 +8,13 @@ from operator import itemgetter
 
 import torch
 import warp as wp
+from isaaclab.utils import configclass
 from isaaclab_experimental.envs import MDP2RLEnv, MDP2RLEnvCfg
 
-from isaaclab.utils import configclass
+from imitationlab.envs.isaaclab.envs._mjwarp_compat import install_mjwarp_compat
+
+PostStepHook = Callable[["TrackingEnv", tuple], None]
+"""Called as ``hook(env, step_result)`` after each step. It must not modify the result."""
 
 
 @configclass
@@ -21,7 +25,40 @@ class TrackingEnvCfg(MDP2RLEnvCfg):
 
 
 class TrackingEnv(MDP2RLEnv):
-    """Preserve upstream scheduling, autoreset and borrowed transition buffers."""
+    """Preserve upstream scheduling, autoreset and borrowed transition buffers.
+
+    ``post_step_hooks`` are host-side monitors. They live on the instance, not in
+    the config, so the config stays serializable.
+    """
+
+    terminal_observation_is_post_step: bool = True
+    """``extras["final_obs"]`` holds the observations after the step, before reset."""
+
+    post_step_hooks: tuple[PostStepHook, ...] | None = None
+
+    def __init__(
+        self,
+        cfg: TrackingEnvCfg,
+        render_mode: str | None = None,
+        *,
+        post_step_hooks: Iterable[PostStepHook] | None = None,
+        **kwargs,
+    ) -> None:
+        # Must precede the solver's first kernel launch.
+        install_mjwarp_compat()
+        super().__init__(cfg, render_mode=render_mode, **kwargs)
+        if post_step_hooks:
+            self.post_step_hooks = tuple(post_step_hooks)
+
+    def add_post_step_hook(self, hook: PostStepHook) -> None:
+        self.post_step_hooks = (*(self.post_step_hooks or ()), hook)
+
+    def step(self, action: torch.Tensor):
+        result = super().step(action)
+        if self.post_step_hooks is not None:
+            for hook in self.post_step_hooks:
+                hook(self, result)
+        return result
 
     def _init_sim(self) -> None:
         scope = getattr(self.cfg, "scene_context", None)

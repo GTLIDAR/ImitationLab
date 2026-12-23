@@ -3,18 +3,32 @@
 Notable changes to ImitationLab are recorded in this file. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
-
-### Added
-
-- [Opt-in G1 tracking on MDP2](docs/g1-mdp2.md) with explicit motion
-  commands, CUDA graph capture and terminal observations.
+## [0.2.1] - Unreleased
 
 ### Changed
 
-- The Isaac Lab environment now uses [Isaac Lab 3.1.0](https://github.com/isaac-sim/IsaacLab/releases/tag/v3.1.0),
-  Isaac Sim 6.3, Newton 1.9, MuJoCo Warp 4.1 and Warp 1.20.1.
-  Isaac Sim supplies the OpenCV module.
+- `imitation-g1-v1` now runs natively on the [Isaac Lab 3.1 MDP2 step](docs/g1-mdp2.md):
+  Warp terms, CUDA graph capture, multi-clip manifests and packed banks,
+  return-weighted resets, friction and torso center-of-mass randomization, and
+  the `explicit`, `fsq` and `spectral` interfaces.
+- `imitationlab pretrain` reads motion data directly and no longer builds an
+  environment.
+- The Isaac Lab environment uses [Isaac Lab 3.1.0](https://github.com/isaac-sim/IsaacLab/releases/tag/v3.1.0),
+  Isaac Sim 6.3, Newton 1.9, MuJoCo Warp 4.1 and Warp 1.20.1. Isaac Sim
+  supplies the OpenCV module.
+- PyTorch 2.16.0 (CUDA 13.2), TorchRL 0.15.0 and TensorDict 0.16.0.
+- The reference-array `push` tool uploads with `HfApi.upload_folder`, as
+  `huggingface_hub` 2 removed `upload_large_folder`.
+
+### Removed
+
+- The manager-based G1 environment, its graph stepper, the expert data plane
+  and the manager MDP terms. Pretraining from Zarr caches, persisted replays
+  or custom trajectory selectors is no longer supported.
+- The latent and chunked actor-command settings, the causal planner and
+  command-publisher contracts, and the reference-selection and prefetch
+  qualification tools that depended on the removed environment.
+- The `env.robot_self_collisions` option; self-collision is off.
 
 ## [0.2.0] - 2026-12-04
 

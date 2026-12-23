@@ -288,11 +288,11 @@ class _FakeHub:
                     ]
                 return _FakeRepoInfo(hub.visibility, siblings)
 
-        return Api()
+            def upload_folder(self, *, folder_path, repo_id, repo_type):
+                hub.uploaded.append(repo_id)
+                hub.folder = Path(folder_path)
 
-    def upload_large_folder(self, *, folder_path, repo_id, repo_type):
-        self.uploaded.append(repo_id)
-        self.folder = Path(folder_path)
+        return Api()
 
 
 @pytest.fixture
@@ -302,9 +302,6 @@ def fake_hub(monkeypatch: pytest.MonkeyPatch):
     def install(visibility: bool | None) -> _FakeHub:
         hub = _FakeHub(visibility)
         monkeypatch.setattr(huggingface_hub, "HfApi", hub.api)
-        monkeypatch.setattr(
-            huggingface_hub, "upload_large_folder", hub.upload_large_folder
-        )
         return hub
 
     return install

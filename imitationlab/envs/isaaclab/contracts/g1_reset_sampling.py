@@ -21,7 +21,7 @@ step's reset, so a failure reaches the very next draw under
 ``reference_prefetch_mode=next`` or ``off``; the task rejects ``next_and_reset``.
 
 The ``*_masked`` methods are the same model over all environments, selected by
-a reset mask, for the captured step (``envs/graph_step/g1.py``). They follow
+a reset mask, for a captured step. They follow
 NDM Gym's ``--reset_masked`` (``bin_ema_w`` and ``sample_frames(N, gate)``): the
 memory advances only on a step where an episode ended, as one ``sample`` call
 per resetting step does. Draws come from caller-supplied uniforms, and the CDF

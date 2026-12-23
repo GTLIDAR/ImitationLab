@@ -108,20 +108,19 @@ from isaaclab.envs import (
     DirectRLEnvCfg,
     ManagerBasedRLEnvCfg,
 )
-from isaaclab.envs.mdp.actions.joint_actions import JointPositionAction
-from imitationlab.envs.isaaclab.envs import ImitationRLEnv
+from imitationlab.envs.isaaclab.task_model.g1_kinematics import (
+    G1_ISAACLAB_JOINT_NAMES,
+)
 from imitationlab.envs.isaaclab.envs.torchrl_adapter import (
     IsaacLabWrapper,
     attach_terminal_obs_reader,
 )
 from imitationlab.runners.launch_compat import hydra_task_config
-from imitationlab.envs.isaaclab.tasks.manager_based.imitation.motion_data import (
-    apply_motion_data,
-)
+from imitationlab.runners.env_binding import apply_motion_data
 from imitationlab.evaluation.video_capture import attach_video_capture
 from imitationlab.algorithms import PPO
 from imitationlab.runners.registry import resolve_agent_cfg_entry_point
-from imitationlab.evaluation.env_access import unwrap_imitation_env
+from imitationlab.evaluation.env_access import G1EvalEnvProtocol, unwrap_imitation_env
 from tensordict import TensorDictBase
 from tensordict.nn import InteractionType
 from torchrl.envs import Compose, RewardClipping, RewardSum, StepCounter, TransformedEnv
@@ -156,23 +155,7 @@ def _copy_env_vector(tensor: torch.Tensor, env_id: int = 0) -> np.ndarray:
     return _to_numpy(tensor[env_id]).astype(np.float32, copy=True)
 
 
-def _disable_observation_corruption(env_cfg: object) -> None:
-    observations = getattr(env_cfg, "observations", None)
-    if observations is None:
-        return
-    for group_name in (
-        "policy",
-        "critic",
-        "expert_state",
-        "expert_window",
-        "reward_input",
-    ):
-        group = getattr(observations, group_name, None)
-        if group is not None and hasattr(group, "enable_corruption"):
-            group.enable_corruption = False
-
-
-def _infer_output_fps(base_env: ImitationRLEnv, env_cfg: object) -> float:
+def _infer_output_fps(base_env: G1EvalEnvProtocol, env_cfg: object) -> float:
     if args_cli.fps > 0.0:
         return float(args_cli.fps)
 
@@ -201,9 +184,9 @@ def _configured_step_dt(env_cfg: object) -> float | None:
 
 
 def _snapshot_robot_state(
-    base_env: ImitationRLEnv, env_id: int = 0
+    base_env: G1EvalEnvProtocol, env_id: int = 0
 ) -> dict[str, np.ndarray]:
-    robot_data = base_env.robot.data
+    robot_data = base_env.scene["robot"].data
     return {
         "root_pos": _copy_env_vector(robot_data.root_pos_w, env_id=env_id),
         "root_quat": _copy_env_vector(robot_data.root_quat_w, env_id=env_id),
@@ -550,17 +533,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         cache_refresh=bool(args_cli.refresh_zarr_dataset),
         wrap_steps=False,
     )
-    if hasattr(env_cfg, "reference_start_frame"):
-        env_cfg.reference_start_frame = 0
-    if hasattr(env_cfg, "random_reset_full_trajectory"):
-        env_cfg.random_reset_full_trajectory = False
-    if hasattr(env_cfg, "random_reset_step_min"):
-        env_cfg.random_reset_step_min = 0
-    if hasattr(env_cfg, "random_reset_step_max"):
-        env_cfg.random_reset_step_max = 0
-    if hasattr(env_cfg, "reset_schedule"):
-        env_cfg.reset_schedule = "sequential"
-    _disable_observation_corruption(env_cfg)
+    # Env i plays clip i % num_trajectories from its first frame.
+    env_cfg.pinned_reset = True
+    env_cfg.pinned_ranks = None
+    env_cfg.pinned_start_frame = 0
+    env_cfg.observation_noise = False
     step_dt = _configured_step_dt(env_cfg)
     if (
         step_dt is not None
@@ -623,11 +600,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     collector_policy = agent.collector_policy
     collector_policy.eval()
 
-    action_term = base_env.action_manager.get_term("joint_pos")
-    if not isinstance(action_term, JointPositionAction):
-        raise TypeError("Expected JointPositionAction term named 'joint_pos'.")
-    action_dim = int(action_term.action_dim)
-    env_ids = torch.arange(num_envs, device=agent.device, dtype=torch.long)
+    action_dim = len(G1_ISAACLAB_JOINT_NAMES)
 
     output_fps = _infer_output_fps(base_env, env_cfg)
     transition_actions: list[list[np.ndarray]] = [[] for _ in range(num_envs)]
@@ -648,7 +621,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         f"[INFO] Recording up to {steps} rollout transitions for {num_envs} env(s)..."
     )
     for _step_idx in range(steps):
-        local_steps = base_env._current_local_steps(env_ids).detach().cpu().reshape(-1)
+        local_steps = base_env.g1_cursor()[1].detach().cpu().reshape(-1)
 
         with (
             torch.inference_mode(),
@@ -660,7 +633,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         if action is None:
             raise RuntimeError("Policy did not write an 'action' tensor.")
         action_2d = action.reshape(num_envs, action_dim).detach()
-        processed_action = base_env._raw_to_processed_action(action_2d, env_ids=env_ids)
+        processed_action = base_env.g1_action_target(action_2d)
 
         with torch.inference_mode():
             td_step = env.step(td)
@@ -744,12 +717,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         "fps": float(output_fps),
         "video_folder": str(video_folder) if video_folder is not None else None,
         "state_semantics": "simulated robot states from closed-loop policy rollout",
-        "action_semantics": "raw JointPositionAction policy action; valid for transition frame t -> t+1",
+        "action_semantics": "raw joint-position policy action; valid for transition frame t -> t+1",
         "action_joint_pos_target_semantics": "processed joint position target after env action scaling/offset",
         "final_frame_action": "repeats previous action; action_valid marks it invalid",
-        "robot_body_names": list(base_env.robot.body_names),
+        "robot_body_names": list(base_env.scene["robot"].body_names),
     }
-    action_joint_names = list(action_term._joint_names)
+    action_joint_names = list(G1_ISAACLAB_JOINT_NAMES)
     output_paths = []
     for rollout_index in range(num_envs):
         output_path = _write_rollout_npz(

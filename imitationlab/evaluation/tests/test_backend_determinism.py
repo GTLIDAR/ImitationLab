@@ -3,12 +3,10 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""The pinning helper must write a real surface or raise.
+"""Randomization profiles of an evaluation config.
 
-These use plain stand-ins rather than the Isaac Lab configs so they run in the
-default (Isaac-free) Pixi environment, which is where the experiment-library
-tests live. The shape mirrors the task config: reset sampling lives on
-``command_interface.reference.selection``.
+Plain stand-ins replace the Isaac Lab configs, so these run in the default
+(Isaac-free) Pixi environment.
 """
 
 from __future__ import annotations
@@ -17,38 +15,7 @@ import pytest
 
 from imitationlab.evaluation.validation.backend_determinism import (
     apply_randomization_profile,
-    describe_reference_selection,
-    pin_reference_start,
 )
-
-
-class _Selection:
-    def __init__(self):
-        self.schedule = "random"
-        self.custom_fn = None
-        self.start_mode = "auto"
-        self.start_frame = 0
-        self.random_step_min = 0
-        self.random_step_max = 200
-        self.full_trajectory = False
-
-
-class _SelectionPreset:
-    """Stands in for an unresolved ``PresetCfg`` (no ``start_mode`` of its own)."""
-
-    def __init__(self):
-        self.default = _Selection()
-        self.frame0 = _Selection()
-
-
-class _Reference:
-    def __init__(self, selection):
-        self.selection = selection
-
-
-class _Interface:
-    def __init__(self, selection):
-        self.reference = _Reference(selection)
 
 
 class _EventTerm:
@@ -71,54 +38,8 @@ class _Events:
 
 
 class _TaskCfg:
-    def __init__(self, selection=None):
-        self.command_interface = _Interface(selection or _SelectionPreset())
-        self.events = _Events()
-
-
-class _ForeignCfg:
-    """A config without the selection surface -- the case that used to pass silently."""
-
     def __init__(self):
         self.events = _Events()
-
-
-def test_pins_the_selection_through_an_unresolved_preset():
-    cfg = _TaskCfg()
-    assert pin_reference_start(cfg) == "command_interface"
-    selection = cfg.command_interface.reference.selection
-    assert selection.start_mode == "fixed"
-    assert selection.start_frame == 0
-    assert selection.schedule == "round_robin"
-    assert selection.full_trajectory is False
-
-
-def test_pins_an_already_resolved_selection():
-    cfg = _TaskCfg(selection=_Selection())
-    assert pin_reference_start(cfg, start_frame=37) == "command_interface"
-    assert cfg.command_interface.reference.selection.start_frame == 37
-
-
-def test_refuses_a_config_it_cannot_pin():
-    # The regression this module exists for: a write onto a field the config
-    # does not read is accepted by a configclass and changes nothing, so an
-    # unrecognized surface must raise instead of reporting success.
-    with pytest.raises(TypeError, match="no"):
-        pin_reference_start(_ForeignCfg())
-
-
-def test_rejects_a_negative_start_frame():
-    with pytest.raises(ValueError, match="start_frame"):
-        pin_reference_start(_TaskCfg(), start_frame=-1)
-
-
-def test_describe_reports_the_pinned_settings():
-    cfg = _TaskCfg()
-    pin_reference_start(cfg, start_frame=5)
-    described = describe_reference_selection(cfg)
-    assert described["surface"] == "command_interface"
-    assert described["start_mode"] == "fixed"
-    assert described["start_frame"] == 5
 
 
 def test_profile_none_removes_every_randomization_source():

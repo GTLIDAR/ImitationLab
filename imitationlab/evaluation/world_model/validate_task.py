@@ -2,8 +2,9 @@
 """Check world-model reward, termination and replay history against a live env.
 
 Uses the selected task's registered ``wm.task_model``. Rewards include terminal
-transitions whenever the environment publishes post-step ``final_obs``. Empty, nonfinite or insufficiently
-correlated comparisons fail rather than silently qualifying a task.
+transitions, read from the environment's post-step ``final_obs``. Empty,
+nonfinite or insufficiently correlated comparisons fail rather than silently
+qualifying a task.
 
     pixi run -e isaaclab python -m imitationlab.evaluation.world_model.validate_task \
         --task imitation-g1-v1 --assert-kitless --num-envs 256 --steps 200 \
@@ -55,6 +56,29 @@ def build_parser():
     return parser
 
 
+def _select_rows(value, ids):
+    """Index every tensor of a (possibly nested) observation mapping."""
+    if hasattr(value, "items"):
+        return {key: _select_rows(item, ids) for key, item in value.items()}
+    return value[ids]
+
+
+def _terminal_observations(final, done, group):
+    """Return ``(env_ids, rows)`` of one group of a step's ``final_obs``.
+
+    Accepts compact rows with ``_env_ids``, full-width rows with ``_env_mask``,
+    and Isaac Lab's bare full-width mapping, where only done rows are valid.
+    """
+    if "_env_ids" in final:
+        return final["_env_ids"].long(), final["obs"][group]
+    if "_env_mask" in final:
+        mask, obs = final["_env_mask"], final["obs"]
+    else:
+        mask, obs = done, final
+    ids = mask.nonzero(as_tuple=False).flatten()
+    return ids, _select_rows(obs[group], ids)
+
+
 def main() -> int:
     command = list(sys.argv)
     if "--assert-kitless" in sys.argv:
@@ -79,6 +103,7 @@ def main() -> int:
     env_cfg, agent_cfg = resolve_task_config(args.task, "wmbptt_cfg_entry_point")
     env_cfg.scene.num_envs = args.num_envs
     env_cfg.seed = args.seed
+    env_cfg.compute_final_obs = True
     kit = needs_kit(env_cfg, args)  # resolves the physics preset before launching
     if args.assert_kitless and kit:
         raise RuntimeError("Selected config requires Kit; pass physics=newton_mjwarp.")
@@ -95,9 +120,10 @@ def main() -> int:
         task = load_task(
             str(agent_cfg.wm.task_model), env, torch.device(env.device), **kwargs
         )
-        post_step_terminal = getattr(env, "terminal_observation_is_post_step", False)
-        rm = env.reward_manager
-        term_index = {n: i for i, n in enumerate(rm._term_names)}
+        if not getattr(env, "terminal_observation_is_post_step", False):
+            raise ValueError(
+                "Expected a G1 environment with post-step terminal observations."
+            )
         replay = SequenceReplay(
             env.num_envs,
             args.steps + 2,
@@ -128,12 +154,14 @@ def main() -> int:
             nxt = task.read_obs(obs[task.obs_group])
             same = (nxt["episode_step"] == rows["episode_step"] + 1) & ~nxt["push"]
             next_state = nxt["state"].clone()
-            if post_step_terminal and "final_obs" in extras:
-                final = extras["final_obs"]
-                ids = final["_env_ids"].long()
-                terminal_rows = task.read_obs(final["obs"][task.obs_group])
-                next_state[ids] = terminal_rows["state"]
-                same[ids] = ~terminal_rows["push"]
+            if "final_obs" in extras:
+                ids, final_rows = _terminal_observations(
+                    extras["final_obs"], terminated | truncated, task.obs_group
+                )
+                if ids.numel():
+                    terminal_rows = task.read_obs(final_rows)
+                    next_state[ids] = terminal_rows["state"]
+                    same[ids] = ~terminal_rows["push"]
             terminal_count += int((same & terminated).sum())
             analytic_reward, parts = task.reward(
                 next_state,
@@ -143,23 +171,15 @@ def main() -> int:
                 rows["rank"],
                 rows["frame"],
             )
-            if post_step_terminal:
-                env_parts = env._g1_reward_parts
-                for name, value in parts.items():
-                    if name in env_parts:
-                        sums.setdefault(name, []).append(
-                            torch.stack((value[same], env_parts[name][same]), -1)
-                        )
-                sums.setdefault("total", []).append(
-                    torch.stack((analytic_reward[same], reward[same]), -1)
-                )
-            else:
-                for name, value in parts.items():
-                    if name in term_index:
-                        env_value = rm._step_reward[:, term_index[name]]
-                        sums.setdefault(name, []).append(
-                            torch.stack((value[same] / task.dt, env_value[same]), -1)
-                        )
+            env_parts = env.g1_reward_parts
+            for name, value in parts.items():
+                if name in env_parts:
+                    sums.setdefault(name, []).append(
+                        torch.stack((value[same], env_parts[name][same]), -1)
+                    )
+            sums.setdefault("total", []).append(
+                torch.stack((analytic_reward[same], reward[same]), -1)
+            )
             hard = task.termination(
                 next_state, rows["context"], rows["rank"], rows["frame"], hard=True
             )
@@ -175,7 +195,7 @@ def main() -> int:
                     float((rebuilt["hist_actions"] - rows["hist_actions"]).abs().max()),
                 )
                 hist_count += env.num_envs
-            if post_step_terminal and getattr(task, "skill", None) is not None:
+            if getattr(task, "skill", None) is not None:
                 expected = task.goal(nxt["state"], nxt["rank"], nxt["frame"])
                 for group in ("policy", "critic"):
                     actual = obs[group]["features"][:, -task.skill.command_dim :]
@@ -187,30 +207,6 @@ def main() -> int:
                     )
                     key = f"{group}_command_max_abs"
                     skill_err[key] = max(skill_err.get(key, 0.0), error)
-            elif getattr(task, "skill", None) is not None:
-                hl = env.current_expert_macro_transition_batch(
-                    horizon_steps=task.skill.frames
-                )["hl"]
-                env_frames = torch.cat(
-                    (hl["state"].unsqueeze(1), hl["future_window"]), 1
-                )[:, : task.skill.frames]
-                mine = task.skill_frames(nxt["state"], nxt["rank"], nxt["frame"])
-                diff = (mine - env_frames).abs()
-                z_env, z_mine = task.skill(env_frames)[:, :-2], task.skill(mine)[:, :-2]
-                for key, value in (
-                    ("joint_pos_max", diff[..., :29].max()),
-                    ("anchor_pos_max", diff[..., 29:32].max()),
-                    ("anchor_rot6d_max", diff[..., 32:38].max()),
-                    ("z_max_abs", (z_mine - z_env).abs().max()),
-                    (
-                        "z_rel_l2",
-                        (
-                            (z_mine - z_env).norm(dim=-1)
-                            / z_env.norm(dim=-1).clamp_min(1e-9)
-                        ).max(),
-                    ),
-                ):
-                    skill_err[key] = max(skill_err.get(key, 0.0), float(value))
         report = {
             "protocol": {
                 "command": command,
@@ -221,7 +217,9 @@ def main() -> int:
                 "action_std": args.action_std,
                 "step_dt": env.step_dt,
                 "resolved_data_cfg": env.cfg.data.to_dict(),
-                "reference_prefetch_mode": env.expert_data_plane.reference_prefetch_mode,
+                "reference_prefetch_mode": (
+                    env.cfg.data.resolved_reference_prefetch_mode()
+                ),
                 "task_model": str(agent_cfg.wm.task_model),
             },
             "terms": {
@@ -230,18 +228,14 @@ def main() -> int:
             },
             "termination_agreement": hard_agree / max(1, hard_total),
             "termination_samples": hard_total,
-            "termination_scope": "all transitions"
-            if post_step_terminal
-            else "survivors (legacy final_obs)",
+            "termination_scope": "all transitions",
             "terminal_samples": terminal_count,
-            "require_terminal_samples": post_step_terminal,
+            "require_terminal_samples": True,
             "history_max_abs_err": hist_err,
             "history_samples": hist_count,
             "skill_goal_max_err": skill_err,
             "describe": task.describe(),
-            "missing_reward_terms": sorted(set(env._g1_reward_parts) - set(sums))
-            if post_step_terminal
-            else [],
+            "missing_reward_terms": sorted(set(env.g1_reward_parts) - set(sums)),
         }
         report["failures"] = qualification_failures(
             report,
@@ -261,16 +255,14 @@ def main() -> int:
                 IsaacLabWrapper,
                 attach_terminal_obs_reader,
             )
-            from imitationlab.envs.isaaclab.tasks.manager_based.imitation.command_interface import (
-                bind_command_interface,
-            )
+            from imitationlab.runners.env_binding import bind_env_config
             from torchrl.envs import Compose, RewardSum, StepCounter, TransformedEnv
             from imitationlab.algorithms import WMBPTT
             from imitationlab.evaluation.world_model.validation import (
                 frozen_policy_replay_check,
             )
 
-            bind_command_interface(agent_cfg, env_cfg)
+            bind_env_config(agent_cfg, env_cfg)
             agent_cfg.env.num_envs = env.num_envs
             agent_cfg.env.env_name = args.task
             agent_cfg.device = str(env.device)

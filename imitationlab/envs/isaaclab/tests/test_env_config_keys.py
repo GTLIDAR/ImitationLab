@@ -1,30 +1,23 @@
 """`train.py` refuses `env.*` overrides that name no declared key.
 
 The guard is safe only if every real task passes it, so each registered task is
-merged here as `train.py` merges it, with its presets resolved. Keys read with
-`getattr` are the trap: they work as undeclared overrides, so a guard that does
-not know them refuses working campaigns.
+merged here as `train.py` merges it, with its presets resolved. A key the
+guard does not know would refuse working campaigns, so the options are listed.
 """
 
 from __future__ import annotations
 
-import ast
 import os
 import subprocess
 import sys
-from pathlib import Path
 
 import gymnasium as gym
 import pytest
 from isaaclab_tasks.utils import resolve_task_config
 
-import imitationlab.envs.isaaclab
 import imitationlab.envs.isaaclab.tasks  # noqa: F401  (registers the gym tasks)
 from imitationlab.paths import REPO_ROOT
 from imitationlab.runners.provenance.config_keys import unknown_config_keys
-from imitationlab.envs.isaaclab.tasks.manager_based.imitation.config.g1.imitation_g1_env import (
-    ImitationG1EnvCfg,
-)
 
 TASK_IDS = sorted(
     spec_id
@@ -42,8 +35,8 @@ TASK_OPTIONS = {
     "reward_heading_velocity": "true",
     "persist_reset_stats": "true",
 }
-# Every key the data plane reads with `getattr`, with a value a run used.
-GETATTR_KEYS = {
+# Expert-window options, with a value a run used.
+EXPERT_WINDOW_KEYS = {
     "expert_macro_frame_stride": "5",
     "expert_macro_anchor_mode": "robot_heading",
     "expert_macro_rollout_anchor_mode": "previous_expert_heading",
@@ -91,44 +84,20 @@ def test_the_options_pass(name: str) -> None:
 
 
 def test_the_prefetch_setting_has_one_name() -> None:
-    """A top-level key would be overwritten or ignored; the data plane reads `data`."""
+    """A top-level key would be overwritten or ignored; the setting lives in `data`."""
     assert _unknown(TASK, "env.reference_prefetch_mode=off") == [
         "env.reference_prefetch_mode"
     ]
     assert _unknown(TASK, "env.data.reference_prefetch_mode=off") == []
 
 
-@pytest.mark.parametrize("name", GETATTR_KEYS)
-def test_the_keys_the_data_plane_reads_stay_accepted(name: str) -> None:
+@pytest.mark.parametrize("name", EXPERT_WINDOW_KEYS)
+def test_the_expert_window_keys_stay_accepted(name: str) -> None:
     env_cfg, _ = resolve_task_config(
-        TASK, None, overrides=[f"env.{name}={GETATTR_KEYS[name]}"]
+        TASK, None, overrides=[f"env.{name}={EXPERT_WINDOW_KEYS[name]}"]
     )
     assert unknown_config_keys(env_cfg, prefix="env") == []
-    assert str(getattr(env_cfg, name)) == GETATTR_KEYS[name]
-
-
-def _data_plane_fallbacks() -> dict[str, object]:
-    source = (
-        Path(imitationlab.envs.isaaclab.__file__).parent / "envs/expert_data_plane.py"
-    )
-    fallbacks: dict[str, object] = {}
-    for node in ast.walk(ast.parse(source.read_text())):
-        if (
-            isinstance(node, ast.Call)
-            and getattr(node.func, "id", None) == "getattr"
-            and len(node.args) == 3
-            and getattr(node.args[1], "value", None) in GETATTR_KEYS
-        ):
-            fallbacks[node.args[1].value] = ast.literal_eval(node.args[2])
-    return fallbacks
-
-
-def test_the_declared_defaults_match_the_data_plane_fallbacks() -> None:
-    """The class defaults equal the read sites' fallbacks, so declaring changed nothing."""
-    fallbacks = _data_plane_fallbacks()
-    assert set(fallbacks) == set(GETATTR_KEYS)
-    cfg = ImitationG1EnvCfg()
-    assert {name: getattr(cfg, name) for name in fallbacks} == fallbacks
+    assert str(getattr(env_cfg, name)) == EXPERT_WINDOW_KEYS[name]
 
 
 def test_train_py_refuses_a_mistyped_env_override_before_the_simulator() -> None:

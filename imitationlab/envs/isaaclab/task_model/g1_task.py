@@ -229,7 +229,7 @@ class FrozenSkillEncoder:
 
 
 def unwrap_isaac_env(env: Any) -> Any:
-    """The Isaac ``ImitationRLEnv`` under TorchRL / gym wrappers."""
+    """The Isaac Lab environment under TorchRL / gym wrappers."""
     stack, seen = [env], set()
     while stack:
         cur = stack.pop()
@@ -244,7 +244,7 @@ def unwrap_isaac_env(env: Any) -> Any:
             nxt = getattr(cur, attr, None)
             if nxt is not None:
                 stack.append(nxt)
-    raise RuntimeError("No Isaac ImitationRLEnv found under the given env.")
+    raise RuntimeError("No Isaac Lab G1 environment found under the given env.")
 
 
 class G1TrackingTask:
@@ -262,7 +262,7 @@ class G1TrackingTask:
     history = 10
     obs_group = "wm"
     goal_depends_on_state = False  # the goal is a function of (rank, frame) alone
-    final_obs_is_post_step = True  # `G1RLEnv` publishes it before the reset
+    final_obs_is_post_step = True  # the env publishes it before the reset
     policy_in_keys: tuple[tuple[str, str], ...] = (
         ("wm", "root_state"),
         ("wm", "joint_state"),

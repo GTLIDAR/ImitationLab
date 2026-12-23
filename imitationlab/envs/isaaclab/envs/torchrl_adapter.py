@@ -92,6 +92,35 @@ class IsaacLabWrapper(GymWrapper):
         # info dicts (often CUDA tensors) across long rollouts.
         self.log_infos = deque(maxlen=1)
 
+    def auto_register_info_dict(
+        self,
+        info_dict_reader=None,
+        *args,
+        **kwargs,
+    ):
+        """Avoid dummy ``rand_step()`` rollouts when TorchRL wraps MDP2 envs.
+
+        TorchRL's ``GymWrapper`` metaclass calls ``auto_register_info_dict``
+        with stock ``terminal_obs_reader`` whenever the inner env exposes
+        ``autoreset_mode`` without matching TorchRL's built-in
+        ``ManagerBasedRLEnv`` / ``DirectRLEnv`` check. Because stock
+        ``terminal_obs_reader`` leaves ``info_spec`` unset, TorchRL would run a
+        dummy ``rand_step()`` inside ``__init__`` (breaking
+        ``wm_only_observations`` and triggering premature graph capture).
+        Substitute :class:`IsaacLabTerminalObsReader`, which declares
+        ``info_spec`` upfront.
+        """
+        if type(info_dict_reader) is terminal_obs_reader:
+            info_dict_reader = IsaacLabTerminalObsReader(
+                observation_spec=self.observation_spec,
+                backend="gymnasium",
+                name=info_dict_reader.name,
+            )
+            return self.set_info_dict_reader(info_dict_reader)
+        return super().auto_register_info_dict(
+            info_dict_reader=info_dict_reader, *args, **kwargs
+        )
+
     def _base_isaac_env(self):
         env = getattr(self, "_env", None)
         return getattr(env, "unwrapped", env)
@@ -120,9 +149,17 @@ class IsaacLabWrapper(GymWrapper):
         return tuple(getattr(self._base_isaac_env(), "required_log_entries", ()))
 
     def live_log_metrics(self) -> dict[str, object]:
-        """Scalars for an agent that steps the env directly, past ``log_infos``."""
+        """Scalars for an agent that steps the env directly, past ``log_infos``.
 
-        return self._reference_transition_metrics()
+        An env with a ``reference_command`` reports its transition metrics; any
+        other env publishes its scalars in ``extras["log"]``, read here.
+        """
+
+        base_env = self._base_isaac_env()
+        if getattr(base_env, "reference_command", None) is not None:
+            return self._reference_transition_metrics()
+        extras = getattr(base_env, "extras", None) or {}
+        return dict(extras.get("log", {}))
 
     @property
     def imitation_interface(self):
@@ -271,15 +308,25 @@ class IsaacLabWrapper(GymWrapper):
 
         # IsaacLab emits Gymnasium-style keys: final_obs / final_info.
         # Keep only terminal entries to avoid introducing scalar log info into
-        # the tensordict info path.
+        # the tensordict info path. ``info`` is the env's own ``extras``, so
+        # build a new dict and leave the env's entry in place.
         if isinstance(info, dict) and "final_obs" in info:
-            info = {"final_obs": info["final_obs"]}
+            final = info["final_obs"]
+            if (
+                isinstance(final, (Mapping, TensorDictBase))
+                and "_env_ids" not in final.keys()
+                and "_env_mask" not in final.keys()
+            ):
+                # Full-width terminal observations (``compute_final_obs``):
+                # only the rows of ``done`` belong to this step.
+                final = {"_env_mask": done, "obs": final}
+            info = {"final_obs": final}
             if self._terminal_swap_is_out_of_place():
                 # `IsaacLabVecGymEnvTransform` never writes into these
                 # tensors (see its `_step`), so they need no defensive copy.
                 return (
                     observations,
-                    reward.unsqueeze(-1),
+                    reward.clone().unsqueeze(-1),
                     terminated.clone().to(dtype=torch.bool),
                     truncated.clone().to(dtype=torch.bool),
                     done.clone().to(dtype=torch.bool),
@@ -295,7 +342,7 @@ class IsaacLabWrapper(GymWrapper):
             observations = CloneObsBuf(observations)
             return (
                 observations,
-                reward.unsqueeze(-1),
+                reward.clone().unsqueeze(-1),
                 terminated.clone().to(dtype=torch.bool),
                 truncated.clone().to(dtype=torch.bool),
                 done.clone().to(dtype=torch.bool),
@@ -304,7 +351,7 @@ class IsaacLabWrapper(GymWrapper):
         else:
             return (
                 observations,
-                reward.unsqueeze(-1),
+                reward.clone().unsqueeze(-1),
                 terminated.clone().to(dtype=torch.bool),
                 truncated.clone().to(dtype=torch.bool),
                 done.clone().to(dtype=torch.bool),
@@ -429,9 +476,9 @@ class IsaacLabTerminalObsReader(terminal_obs_reader):
     def __init__(self, observation_spec: Composite, backend, name: str = "final"):
         super().__init__(observation_spec=observation_spec, backend=backend, name=name)
         # Set by `attach_terminal_obs_reader` when it installs
-        # `IsaacLabVecGymEnvTransform`: the batched terminal rows are then
-        # handed to that transform instead of being scattered into full-size
-        # ``final`` buffers that it would gather back.
+        # `IsaacLabVecGymEnvTransform`: the terminal rows are then handed to
+        # that transform instead of being written into ``final`` buffers that
+        # it would read back.
         self.hand_off_batched = False
         self.pending_terminal_obs: tuple[torch.Tensor, object] | None = None
         # Avoid recursive final/final specs when the wrapped observation spec
@@ -512,10 +559,36 @@ class IsaacLabTerminalObsReader(terminal_obs_reader):
             buf[ids] = val.to(device=buf.device, dtype=buf.dtype)
         return buf
 
+    def _build_spec_buffer_masked(
+        self,
+        spec: object,
+        mask: torch.Tensor,
+        obs: object,
+        key_path: tuple[str, ...],
+    ) -> object:
+        if isinstance(spec, Composite):
+            td = _zero_from_spec(spec)
+            for subkey in spec.keys():
+                td.set(
+                    subkey,
+                    self._build_spec_buffer_masked(
+                        spec[subkey], mask, obs, (*key_path, subkey)
+                    ),
+                )
+            return td
+
+        buf = spec.zero()
+        val = self._extract_nested_value(obs, key_path)
+        if isinstance(val, torch.Tensor):
+            rows = mask.to(device=buf.device).reshape(-1, *([1] * (buf.ndim - 1)))
+            buf = torch.where(rows, val.to(device=buf.device, dtype=buf.dtype), buf)
+        return buf
+
     def __call__(self, info_dict, tensordict):
-        # ImitationRLEnv publishes final_obs batched:
-        # {"_env_ids": LongTensor[k], "obs": nested dict of [k, ...] tensors}.
-        # Other Gymnasium envs publish the object array
+        # Two batched forms of final_obs are read:
+        # {"_env_ids": LongTensor[k], "obs": nested dict of [k, ...] tensors}
+        # and {"_env_mask": BoolTensor[n], "obs": nested dict of [n, ...]
+        # tensors}. Other Gymnasium envs publish the object array
         # np.ndarray(num_envs, dtype=object) with per-env dicts; both are
         # consumed here.
         backend_key = self.backend_key[self.backend]
@@ -531,14 +604,15 @@ class IsaacLabTerminalObsReader(terminal_obs_reader):
             # a step without published terminal rows hands off nothing.
             if final_obs is not None and not isinstance(final_obs, dict):
                 raise RuntimeError(
-                    "The terminal-observation hand-off needs the batched "
-                    "`final_obs` of ImitationRLEnv ({'_env_ids', 'obs'}); got "
-                    f"{type(final_obs).__name__}. attach_terminal_obs_reader "
-                    "enables the hand-off only for ImitationRLEnv."
+                    "The terminal-observation hand-off needs a batched "
+                    "`final_obs` ({'_env_ids' or '_env_mask', 'obs'}); got "
+                    f"{type(final_obs).__name__}."
                 )
-            self.pending_terminal_obs = (
-                None if final_obs is None else (final_obs["_env_ids"], final_obs["obs"])
-            )
+            if final_obs is None:
+                self.pending_terminal_obs = None
+            else:
+                selector = "_env_mask" if "_env_mask" in final_obs else "_env_ids"
+                self.pending_terminal_obs = (final_obs[selector], final_obs["obs"])
             return tensordict
 
         if final_obs is None:
@@ -547,6 +621,15 @@ class IsaacLabTerminalObsReader(terminal_obs_reader):
                 tensordict.set(
                     (self.name, key), _zero_from_spec(self.info_spec[self.name, key])
                 )
+            return tensordict
+
+        if isinstance(final_obs, dict) and "_env_mask" in final_obs:
+            mask = final_obs["_env_mask"]
+            obs = final_obs["obs"]
+            for key in self.info_spec[self.name].keys():
+                spec = self.info_spec[self.name, key]
+                buf = self._build_spec_buffer_masked(spec, mask, obs, (key,))
+                tensordict.set((self.name, key), buf)
             return tensordict
 
         if isinstance(final_obs, dict):
@@ -581,7 +664,8 @@ class IsaacLabVecGymEnvTransform(VecGymEnvTransform):
     own defensive copies of every observation. Here the reader hands over the
     env's batched terminal rows (``final_obs["_env_ids"]`` and the ``[k, ...]``
     observations, the same rows in the same ascending env order), and each
-    ``next`` leaf becomes ``leaf.index_copy(0, env_ids, rows)``: a new tensor,
+    ``next`` leaf becomes ``leaf.index_copy(0, env_ids, rows)`` or, for
+    full-width rows with a done mask, ``torch.where(mask, rows, leaf)``: a new tensor,
     so the env's buffers stay untouched and serve as the saved reset
     observations without a copy. The ``next`` observations hold the parent's
     values: done rows without a published terminal row (a reset the env's
@@ -653,34 +737,43 @@ class IsaacLabVecGymEnvTransform(VecGymEnvTransform):
         # a new tensor. One copy per leaf instead of the parent's two.
         saved_next = next_tensordict.select(*leaf_keys)
         done_rows = done.reshape(done.shape[0], -1).any(-1)
-        if pending is None:
-            env_ids = terminal_obs = None
-            unpublished = done_rows
-        else:
-            env_ids, terminal_obs = pending
-            env_ids = env_ids.to(device=done_rows.device, dtype=torch.long)
-            # Done rows without a published terminal row; device-side, no sync.
-            unpublished = done_rows.index_fill(0, env_ids, False)
+        env_ids = env_mask = terminal_obs = None
+        unpublished = done_rows
+        if pending is not None:
+            selector, terminal_obs = pending
+            selector = selector.to(device=done_rows.device)
+            if selector.dtype == torch.bool:
+                env_mask = selector.reshape(-1)
+                unpublished = done_rows & ~env_mask
+            else:
+                env_ids = selector.long()
+                # Done rows without a published terminal row; device-side, no sync.
+                unpublished = done_rows.index_fill(0, env_ids, False)
         for key in leaf_keys:
             dst = next_tensordict.get(key)
             new = dst
-            if env_ids is not None:
-                ids = env_ids.to(device=dst.device)
+            row_shape = (-1, *([1] * (dst.ndim - 1)))
+            if pending is not None:
                 src = reader._extract_nested_value(
                     terminal_obs, key if isinstance(key, tuple) else (key,)
                 )
                 if isinstance(src, torch.Tensor):
                     src = src.to(device=dst.device, dtype=dst.dtype)
+                if env_mask is not None:
+                    if not isinstance(src, torch.Tensor):
+                        src = torch.zeros((), device=dst.device, dtype=dst.dtype)
+                    rows = env_mask.to(device=dst.device).reshape(row_shape)
+                    new = torch.where(rows, src, dst)
                 else:
-                    src = torch.zeros(
-                        (ids.numel(), *dst.shape[1:]),
-                        device=dst.device,
-                        dtype=dst.dtype,
-                    )
-                new = dst.index_copy(0, ids, src)
-            mask = unpublished.to(device=dst.device).reshape(
-                -1, *([1] * (dst.ndim - 1))
-            )
+                    ids = env_ids.to(device=dst.device)
+                    if not isinstance(src, torch.Tensor):
+                        src = torch.zeros(
+                            (ids.numel(), *dst.shape[1:]),
+                            device=dst.device,
+                            dtype=dst.dtype,
+                        )
+                    new = dst.index_copy(0, ids, src)
+            mask = unpublished.to(device=dst.device).reshape(row_shape)
             new = torch.where(
                 mask, torch.zeros((), device=dst.device, dtype=dst.dtype), new
             )
@@ -690,19 +783,22 @@ class IsaacLabVecGymEnvTransform(VecGymEnvTransform):
 
 
 def _publishes_batched_final_obs(env) -> bool:
-    """Whether the Isaac Lab env under a TorchRL wrapper chain is an ``ImitationRLEnv``.
+    """Whether the env under a TorchRL wrapper chain publishes batched ``final_obs``.
 
-    Only :class:`~imitationlab.envs.isaaclab.envs.ImitationRLEnv` publishes the
-    batched ``final_obs`` the hand-off needs; other Gymnasium envs publish an
-    object array.
+    That is an env that computes full-width final observations
+    (``compute_final_obs``), or one that publishes the terminal rows itself
+    (``_publish_terminal_obs``). Other Gymnasium envs publish an object array.
     """
-    from .imitation_rl_env import ImitationRLEnv
-
     current = env
     for _ in range(8):
         inner = current.__dict__.get("_env") if hasattr(current, "__dict__") else None
         if inner is not None:
-            return isinstance(getattr(inner, "unwrapped", inner), ImitationRLEnv)
+            base = getattr(inner, "unwrapped", inner)
+            return bool(
+                getattr(base, "_compute_final_obs", False)
+                or getattr(getattr(base, "cfg", None), "compute_final_obs", False)
+                or callable(getattr(base, "_publish_terminal_obs", None))
+            )
         current = getattr(current, "base_env", None)
         if current is None:
             return False
@@ -718,12 +814,11 @@ def attach_terminal_obs_reader(env):
     partial reset returns no observation and TorchRL zero-fills the first
     observation of every new episode. Keep the outer env.
 
-    With the ``terminal_swap`` collection fast path on and an
-    :class:`~imitationlab.envs.isaaclab.envs.ImitationRLEnv` underneath (the env that
-    publishes batched ``final_obs``), the ``VecGymEnvTransform`` that the
+    With the ``terminal_swap`` collection fast path on and an env that publishes
+    batched ``final_obs`` underneath, the ``VecGymEnvTransform`` that the
     wrapper attached is replaced by :class:`IsaacLabVecGymEnvTransform` (same
     final name, missing-observation value and autoreset mode), and the reader
-    hands it the batched terminal rows. Every other env keeps the stock path.
+    hands it the terminal rows. Every other env keeps the stock path.
     """
     reader = IsaacLabTerminalObsReader(
         observation_spec=env.observation_spec, backend="gymnasium"
@@ -745,7 +840,7 @@ def attach_terminal_obs_reader(env):
         logger.info("terminal_swap fast path: IsaacLabVecGymEnvTransform installed.")
     elif _FAST_TERMINAL_SWAP:
         logger.warning(
-            "terminal_swap fast path requested but not installed (needs "
-            "ImitationRLEnv and the stock VecGymEnvTransform); using the stock swap."
+            "terminal_swap fast path requested but not installed (needs batched "
+            "final_obs and the stock VecGymEnvTransform); using the stock swap."
         )
     return env

@@ -1,326 +1,1026 @@
-"""Nominal 50 Hz G1 explicit tracking on a single LAFAN1 reference."""
+"""``imitation-g1-v1``: G1 full-body tracking on Isaac Lab's native MDP2 runtime.
+
+MDP design reimplemented from zita-ch/supermimic_vibed 0525a23 (MIT). The
+post-action state is scored at frame ``f + 1``; the histories then advance once,
+the terminal observations are taken, and only then do ended worlds reset.
+
+``bank`` and ``macro_sampler`` are read without a simulator, so importing this
+package must not import Isaac Lab, Newton or Warp. ``G1TrackingEnv`` and
+``ImitationG1EnvCfg`` are therefore built on first access, and every such import
+below is local to the method that needs it.
+
+The control step is an MDP2 ``TaskCfg`` whose terms launch the Warp kernels of
+``warp_terms``. The env owns the buffers: clip rank, start frame, histories,
+context and counters.
+"""
 
 from __future__ import annotations
 
-import json
-import re
-from pathlib import Path
+import functools
+from typing import Any
 
-import numpy as np
 import torch
-import warp as wp
-from isaaclab_experimental import mdp2
-from isaaclab_experimental.envs import MDP2RLEnvCfg
-from isaaclab_isaacsim.sim.schemas import PhysxRigidBodyCfg
-from isaaclab_newton.physics import MJWarpSolverCfg, NewtonCfg
-from isaaclab_newton.sim.schemas import NewtonArticulationCfg
-from newton import ModelFlags
 
-import isaaclab.sim as sim
-from isaaclab.assets import AssetBaseCfg
-from isaaclab.scene import InteractiveSceneCfg
+__all__ = ["G1TrackingEnv", "ImitationG1EnvCfg", "build_cfg", "make_imitation_g1_v1"]
 
-from imitationlab.envs.isaaclab.assets.unitree_g1.config import (
-    UNITREE_G1_29DOF_MIMIC_ACTION_SCALE,
-    UNITREE_G1_29DOF_MIMIC_CFG,
-    unitree_g1_29dof_usd_articulation_cfg,
-)
-from imitationlab.envs.isaaclab.task_model.g1_kinematics import (
-    G1_ISAACLAB_JOINT_NAMES,
-    G1_TRACKED_BODY_NAMES,
-    quat_wxyz_to_matrix,
-)
-from imitationlab.envs.isaaclab.task_model.g1_math import (
-    CONTROL_DT,
-    G1MDP,
-    G1ReferenceLibrary,
-)
-from imitationlab.envs.isaaclab.tasks.mdp2.common import reference_clock
+#: Above this many bank rows the reference bodies are computed by forward
+#: kinematics instead of being held in a 252-float-per-row device table.
+MAX_BODY_TABLE_ROWS = 50_000
+
+_TERMINATIONS = ("time_out", "reference_finished", "tracking_failed")
+_WM_GROUP = "wm"
 
 
-def _load_clip(manifest: Path) -> torch.Tensor:
-    """Return XYZ, WXYZ and canonical joints. Unnamed files use Isaac order."""
-    clips = json.loads(manifest.read_text())["dataset"]["trajectories"]["lafan1_csv"]
-    if len(clips) != 1:
-        raise ValueError("Explicit G1 tracking needs one LAFAN1 clip.")
-    clip = clips[0]
-    with np.load(manifest.parent / clip["path"], allow_pickle=False) as data:
-        if data["fps"].item() != 50:
-            raise ValueError("G1 tracking needs a 50 Hz reference.")
-        if "qpos" in data:
-            rows = data["qpos"]
-        else:
-            # Older LAFAN1 clips store the pelvis as the first body.
-            rows = np.concatenate(
-                (
-                    data["body_pos_w"][:, 0],
-                    data["body_quat_w"][:, 0],
-                    data["joint_pos"],
-                ),
-                axis=1,
+class _G1TrackingMixin:
+    """The G1 MDP on ``TrackingEnv``; see the module docstring."""
+
+    terminal_env_group = _WM_GROUP
+
+    def __init__(self, cfg, render_mode=None, **kwargs):
+        cfg.resolve()
+        self._g1_seed = 0
+        self.g1_skill = self._g1_load_skill(cfg)
+        self._g1_task_cfg = None
+        super().__init__(cfg, render_mode=render_mode, **kwargs)
+        self._g1_seed = int(self._seed)
+        self._g1_setup()
+
+    # -- construction ----------------------------------------------------------
+
+    @staticmethod
+    def _g1_load_skill(cfg):
+        if not cfg.skill_encoder_path:
+            return None
+        from imitationlab.envs.isaaclab.task_model.g1_task import FrozenSkillEncoder
+
+        skill = FrozenSkillEncoder(
+            cfg.skill_encoder_path,
+            torch.device(cfg.sim.device),
+            latent_mode=cfg.skill_encoder_mode,
+        )
+        if cfg.skill_encoder_sha256 not in (None, "", skill.weights_sha256):
+            raise ValueError(
+                "The skill encoder SHA-256 does not match the pinned weights."
             )
-        joints = G1_ISAACLAB_JOINT_NAMES
-        if rows.ndim != 2 or rows.shape[1] != 7 + len(joints):
-            raise ValueError("Invalid G1 reference pose width.")
-        if "joint_names" in data:
-            names = data["joint_names"].astype(str)
-            if names.shape != (len(joints),) or set(names) != set(joints):
-                raise ValueError(
-                    "joint_names must contain every G1 joint exactly once."
-                )
-            columns = {name: i for i, name in enumerate(names, start=7)}
-            rows = rows[:, [*range(7), *(columns[name] for name in joints)]]
-    # Manifest bounds are one-based and inclusive.
-    start, end = clip.get("frame_range", (1, len(rows)))
-    if not 1 <= start < end <= len(rows):
-        raise ValueError("Invalid G1 reference range.")
-    poses = torch.from_numpy(rows[start - 1 : end]).float()
-    if not torch.isfinite(poses).all() or (poses[:, 3:7].norm(dim=1) < 1e-6).any():
-        raise ValueError("Invalid G1 reference pose.")
-    poses[:, 3:7] = torch.nn.functional.normalize(poses[:, 3:7])
-    return poses
+        return skill
 
+    def _build(self, task, previous=None):
+        self._g1_task_cfg = self._g1_make_task()
+        return super()._build(self._g1_task_cfg, previous)
 
-class _Tracking:
-    """Bind the live asset to the same task math as the imagined rollouts."""
+    def _bind(self):
+        # The base class reads the task from the config; the config stays
+        # serializable because the task holds bound methods only here.
+        self.cfg.task = self._g1_task_cfg
+        try:
+            super()._bind()
+        finally:
+            self.cfg.task = None
 
-    def __init__(self, poses):
-        self.poses = poses
+    def _g1_make_task(self):
+        from isaaclab_experimental import mdp2
 
-    def bind(self, robot, default_q, mask):
-        device = default_q.device
-        indices, _ = robot.find_joints(
-            list(G1_ISAACLAB_JOINT_NAMES), preserve_order=True
-        )
-        bodies, _ = robot.find_bodies(list(G1_TRACKED_BODY_NAMES), preserve_order=True)
-        self.joints = torch.tensor(indices, device=device)
-        self.bodies = torch.tensor(bodies, device=device)
-        scales = [
-            next(
-                s
-                for pattern, s in UNITREE_G1_29DOF_MIMIC_ACTION_SCALE.items()
-                if re.fullmatch(pattern, name)
-            )
-            for name in G1_ISAACLAB_JOINT_NAMES
-        ]
-        self.scale = default_q.new_tensor(scales)
-        self.library = G1ReferenceLibrary.from_qpos(
-            self.poses, [len(self.poses)], device=device
-        )
-        self.math = G1MDP(self.library, default_q[0, self.joints])
-        self.rank = torch.zeros(len(default_q), dtype=torch.long, device=device)
-        self.context = default_q.new_zeros((len(default_q), 33))
-        # In this scene the only shapes are the G1 and the ground. Match
-        # the nominal friction in the critic to both sides of each contact.
-        friction = 1.0
-        manager = sim.SimulationContext.instance().backend_manager
-        wp.to_torch(manager.backend.model.shape_material_mu).fill_(friction)
-        manager.add_model_change(ModelFlags.SHAPE_PROPERTIES)
-        self.context[:, 0] = friction
-        state = self.library.ref_state(self.rank, self.rank).clone()
-        limits = robot.data.joint_pos_limits.torch[0, self.joints]
-        state[:, 13:42].clamp_(limits[:, 0], limits[:, 1])
-        self.start = state
-        self.start_proprio = self.math.proprio(
-            state, torch.zeros_like(state[:, 13:42]), self.context, self.rank, self.rank
-        )
-
-    def reset(self, mask, robot, origins, pose, com_vel, q, qd, target, history):
-        """Convert link-origin velocity to COM velocity for the MDP2 writer."""
-        state = self.start
-        quat = state[:, 3:7]
-        offset = robot.data.body_com_pos_b.torch[:, 0]
-        lever = (quat_wxyz_to_matrix(quat) @ offset[..., None]).squeeze(-1)
-        omega = state[:, 10:13]
-        linear = state[:, 7:10] + torch.linalg.cross(omega, lever)
-        mask = mask[:, None]
-        pose.copy_(
-            torch.where(
-                mask,
-                torch.cat((state[:, :3] + origins, quat[:, 1:], quat[:, :1]), -1),
-                pose,
-            )
-        )
-        com_vel.copy_(torch.where(mask, torch.cat((linear, omega), -1), com_vel))
-        for dst, src in (
-            (q, state[:, 13:42]),
-            (qd, state[:, 42:]),
-            (target, state[:, 13:42]),
-        ):
-            dst.index_copy_(
-                1, self.joints, torch.where(mask, src, dst.index_select(1, self.joints))
-            )
-        history.copy_(
-            torch.where(mask[:, :, None], self.start_proprio[:, None], history)
-        )
-
-    def act(self, action, target, mask):
-        target.index_copy_(1, self.joints, self.math.default_q + self.scale * action)
-
-    def state(self, robot, origins, pose, q, qd):
-        return torch.cat(
-            (
-                pose[:, :3] - origins,
-                pose[:, 6:],
-                pose[:, 3:6],
-                robot.data.root_link_lin_vel_w.torch,
-                robot.data.root_link_ang_vel_w.torch,
-                q.index_select(1, self.joints),
-                qd.index_select(1, self.joints),
-            ),
-            -1,
-        )
-
-    def append(self, history, state, action, frame):
-        # Reset-event update runs once after scoring and before final observations.
-        x = self.math.proprio(state, action, self.context, self.rank, frame.long())
-        history.copy_(torch.cat((history[:, 1:], x[:, None]), 1))
-
-    def reward(self, robot, origins, state, action, previous, frame):
-        data = robot.data
-        pos = data.body_pos_w.torch.index_select(1, self.bodies) - origins[:, None]
-        quat = data.body_quat_w.torch.index_select(1, self.bodies)
-        rot = quat_wxyz_to_matrix(torch.roll(quat, 1, dims=-1))
-        body = (
-            pos,
-            rot,
-            data.body_link_lin_vel_w.torch.index_select(1, self.bodies),
-            data.body_link_ang_vel_w.torch.index_select(1, self.bodies),
-        )
-        value, _ = self.math.reward(
-            state, action, previous, self.rank, frame.long(), body_state=body
-        )
-        previous.copy_(action)
-        return value / CONTROL_DT
-
-    def failed(self, state, frame):
-        return self.math.termination(state, self.rank, frame.long(), hard=True)
-
-    def policy(self, history, frame):
-        return torch.cat(
-            (history.flatten(1), self.library.goal(self.rank, frame.long(), 10)), -1
-        )
-
-    def critic(self, state, frame):
-        features = self.math.critic_features(
-            state, self.context, self.rank, frame.long()
-        )
-        return torch.cat((features, self.library.goal(self.rank, frame.long(), 10)), -1)
-
-
-def _task(poses):
-    track = _Tracking(poses)
-    robot = mdp2.Entity("robot")
-    scene = {"robot": robot, "origins": mdp2.Entity("scene").env_origins}
-    commands, quantities = reference_clock(len(poses) - 1)
-    frame = mdp2.quantities.frame
-    current = {"state": mdp2.quantities.live, "frame": frame}
-    quantities["live"] = mdp2.Quantity(
-        mdp2.Term(torch=track.state, shape=("worlds", 71)),
-        inputs={
-            **scene,
+        robot = mdp2.Entity("robot")
+        written = {
             "pose": robot.root_link_pose_w,
+            "com_vel": robot.root_com_vel_w,
             "q": robot.joint_pos,
             "qd": robot.joint_vel,
-        },
-    )
-    history = mdp2.term_state("events.reference", "history")
+            "target": robot.joint_pos_target,
+        }
+        cursor = {"frame": mdp2.quantities.frame}
 
-    def features(fn, width, **inputs):
-        term = mdp2.Term(torch=fn, shape=("worlds", width))
-        return mdp2.ObservationGroup(
-            {"features": mdp2.Observation(term, inputs=inputs)}, concatenate=False
+        def termination(fn, **kwargs):
+            return mdp2.Termination(mdp2.Term(torch=fn), inputs=cursor, **kwargs)
+
+        def group(**terms):
+            return mdp2.ObservationGroup(
+                {
+                    name: mdp2.Observation(mdp2.Term(torch=fn, shape=("worlds", width)))
+                    for name, (fn, width) in terms.items()
+                },
+                concatenate=False,
+            )
+
+        observations = {
+            _WM_GROUP: group(
+                root_state=(self._g1_obs_root_state, 130),
+                joint_state=(functools.partial(self._g1_obs_wm, "joint_state"), 580),
+                last_action=(functools.partial(self._g1_obs_wm, "last_action"), 290),
+                reference_cursor=(
+                    functools.partial(self._g1_obs_wm, "reference_cursor"),
+                    3,
+                ),
+                sim_context=(functools.partial(self._g1_obs_wm, "sim_context"), 33),
+                push_flag=(functools.partial(self._g1_obs_wm, "push_flag"), 1),
+                proprio_history=(
+                    functools.partial(self._g1_obs_wm, "proprio_history"),
+                    990,
+                ),
+            )
+        }
+        if not self.cfg.wm_only_observations:
+            skill = self.g1_skill
+            command = 730 if skill is None else int(skill.command_dim)
+            observations["policy"] = group(
+                features=(self._g1_obs_policy, 990 + command)
+            )
+            observations["critic"] = group(
+                features=(self._g1_obs_critic, 184 + command)
+            )
+
+        return mdp2.TaskCfg(
+            quantities={
+                "frame": mdp2.Quantity(
+                    mdp2.Term(torch=self._g1_prepare_score, shape=("worlds",))
+                )
+            },
+            actions={
+                "joint_pos": mdp2.Action(
+                    mdp2.Term(torch=self._g1_action_term, shape=("worlds", 29)),
+                    outputs={"target": robot.joint_pos_target},
+                )
+            },
+            events={
+                "reference": mdp2.Event(
+                    mdp2.Term(
+                        torch=mdp2.Implementation(
+                            self._g1_reset_event, update=self._g1_post_score
+                        )
+                    ),
+                    outputs=written,
+                )
+            },
+            rewards={
+                "replica": mdp2.Reward(
+                    mdp2.Term(torch=self._g1_reward_term), inputs=cursor
+                )
+            },
+            terminations={
+                "time_out": termination(self._g1_term_time_out, time_out=True),
+                "reference_finished": termination(
+                    self._g1_term_finished, time_out=True
+                ),
+                "tracking_failed": termination(self._g1_term_failed),
+            },
+            observations=observations,
         )
 
-    return mdp2.TaskCfg(
-        commands=commands,
-        quantities=quantities,
-        actions={
-            "joint_pos": mdp2.Action(
-                mdp2.Term(torch=track.act, shape=("worlds", 29)),
-                outputs={"target": robot.joint_pos_target},
-            )
-        },
-        events={
-            "bind": mdp2.Event(
-                mdp2.Term(torch=track.bind),
-                mode=mdp2.EventMode.STARTUP,
-                inputs={"robot": robot, "default_q": robot.default_joint_pos},
-            ),
-            "reference": mdp2.Event(
-                mdp2.Term(
-                    torch=mdp2.Implementation(track.reset, update=track.append),
-                    state={"history": mdp2.State(("worlds", 10, 99), persistent=True)},
-                ),
-                inputs={**scene, **current, "action": mdp2.last_action},
-                outputs={
-                    "pose": robot.root_link_pose_w,
-                    "com_vel": robot.root_com_vel_w,
-                    "q": robot.joint_pos,
-                    "qd": robot.joint_vel,
-                    "target": robot.joint_pos_target,
-                },
-            ),
-        },
-        rewards={
-            "replica": mdp2.Reward(
-                mdp2.Term(
-                    torch=track.reward, state={"previous": mdp2.State(("worlds", 29))}
-                ),
-                inputs={**scene, **current, "action": mdp2.last_action},
-            )
-        },
-        terminations={
-            "time_out": mdp2.TimeLimit(10.0),
-            "tracking_failed": mdp2.Termination(
-                mdp2.Term(torch=track.failed), inputs=current
-            ),
-            "reference_finished": mdp2.Termination(
-                mdp2.Term(torch=lambda frame: frame >= len(poses) - 1),
-                inputs={"frame": frame},
-                time_out=True,
-            ),
-        },
-        observations={
-            "policy": features(track.policy, 1720, history=history, frame=frame),
-            "critic": features(track.critic, 914, **current),
-        },
-    )
+    def _g1_setup(self):
+        """Bank, buffers, task model, sampler and startup randomization."""
+        import warp as wp
 
+        from imitationlab.envs.isaaclab.assets.unitree_g1.config import (
+            UNITREE_G1_29DOF_MIMIC_ACTION_SCALE,
+        )
+        from imitationlab.envs.isaaclab.contracts.g1_reset_sampling import (
+            G1ResetSampler,
+        )
+        from imitationlab.envs.isaaclab.contracts.training_log import (
+            REQUIRED_ENV_LOG_ENTRIES,
+        )
+        from imitationlab.envs.isaaclab.task_model.g1_kinematics import (
+            G1_ISAACLAB_JOINT_NAMES,
+            G1_TRACKED_BODY_NAMES,
+        )
+        from imitationlab.envs.isaaclab.task_model.g1_task import (
+            G1LatentTrackingTask,
+            G1TrackingTask,
+        )
+        from imitationlab.envs.isaaclab.tasks.mdp2.g1 import warp_terms
+        from imitationlab.envs.isaaclab.tasks.mdp2.g1.bank import (
+            load_g1_reference_library,
+            resolve_excluded_ranks,
+        )
 
-def build_cfg(bank: str, num_envs: int, *, capture: bool) -> MDP2RLEnvCfg:
-    """Build a deterministic nominal tracking task with resets at clip start."""
-    scene = InteractiveSceneCfg(num_envs=num_envs, env_spacing=0.0)
-    scene.ground = AssetBaseCfg(prim_path="/World/ground", spawn=sim.GroundPlaneCfg())
-    robot = unitree_g1_29dof_usd_articulation_cfg(UNITREE_G1_29DOF_MIMIC_CFG)
-    robot.prim_path = "{ENV_REGEX_NS}/Robot"
-    robot.spawn.activate_contact_sensors = False
-    robot.spawn.articulation_props = [
-        NewtonArticulationCfg(self_collision_enabled=False)
-    ]
-    robot.spawn.rigid_props = {
-        "/.*": [
-            PhysxRigidBodyCfg(
-                disable_gravity=False, linear_damping=0.0, angular_damping=0.0
+        cfg = self.cfg
+        n, device = self.num_envs, self.device
+        robot = self.scene["robot"]
+        ids, _ = robot.find_joints(list(G1_ISAACLAB_JOINT_NAMES), preserve_order=True)
+        bodies, _ = robot.find_bodies(list(G1_TRACKED_BODY_NAMES), preserve_order=True)
+        self._g1_joint_ids = torch.tensor(ids, device=device, dtype=torch.long)
+        self._g1_body_ids = torch.tensor(bodies, device=device, dtype=torch.long)
+        self.g1_default_q = robot.data.default_joint_pos.torch[
+            0, self._g1_joint_ids
+        ].clone()
+        self.g1_action_scale = self.g1_default_q.new_tensor(
+            [
+                _match(UNITREE_G1_29DOF_MIMIC_ACTION_SCALE, name)
+                for name in G1_ISAACLAB_JOINT_NAMES
+            ]
+        )
+        self.control_substeps = int(cfg.sim.physics.num_substeps) * int(cfg.decimation)
+        self.required_log_entries = REQUIRED_ENV_LOG_ENTRIES
+
+        data = cfg.data
+        arrays = data.reference_arrays_dir
+        if arrays is None and data.manifest is None:
+            raise ValueError(
+                "Set env.data.manifest or env.data.reference_arrays_dir to the "
+                "reference clips."
             )
+        bank = load_g1_reference_library(
+            manifest=None if arrays is not None else data.manifest,
+            reference_arrays_dir=arrays,
+            clips=data.clips,
+            takes=data.takes,
+            persist_id=data.persist_id if arrays is not None else None,
+            device=device,
+            num_envs=n,
+            library_host_mapped=cfg.library_host_mapped,
+            library_managed=cfg.library_managed,
+            library_host_shared=cfg.library_host_shared,
+            library_shared_file=cfg.library_shared_file or "",
+        )
+        self.g1_library = bank.library
+        self._g1_motion_names = tuple(bank.motion_names)
+
+        def zeros(*shape, dtype=torch.float32):
+            return torch.zeros(shape, device=device, dtype=dtype)
+
+        self.g1_context = zeros(n, 33)
+        self.g1_states = zeros(n, 10, 71)
+        self.g1_actions = zeros(n, 10, 29)
+        self.g1_proprio = zeros(n, 10, 99)
+        self._g1_state = zeros(n, 71)
+        self._g1_action = zeros(n, 29)
+        self._g1_previous_action = zeros(n, 29)
+        self._g1_rank = zeros(n)
+        self._g1_start = zeros(n)
+        self._g1_frame = zeros(n)
+        self._g1_pinned_rank = zeros(n)
+        self._g1_pinned_start = zeros(n)
+        # Own step count: MDP2 advances ``episode_length`` in a generated kernel
+        # that runs after the Torch quantities of the same step.
+        self._g1_episode_step = zeros(n, dtype=torch.int32)
+        self._g1_noise_counter = zeros(n, dtype=torch.int32)
+        self._g1_reset_counter = zeros(n, dtype=torch.int32)
+        self._g1_env_index = torch.arange(n, device=device)
+        self._g1_failed = zeros(n, dtype=torch.bool)
+        self._g1_root_lin = zeros(n, 3)
+        self._g1_root_ang = zeros(n, 3)
+        self._g1_body_lin = zeros(n, robot.num_bodies, 3)
+        self._g1_body_ang = zeros(n, robot.num_bodies, 3)
+        self._g1_reward_parts = zeros(n, len(warp_terms.REWARD_NAMES))
+        self._g1_reward = zeros(n)
+        self._g1_metrics = zeros(n, len(warp_terms.METRIC_NAMES))
+        self._g1_episode_metrics = zeros(n, len(warp_terms.METRIC_NAMES))
+        self._g1_episode_steps = zeros(n)
+        self._g1_log_metrics = zeros(len(warp_terms.METRIC_NAMES))
+        self._g1_log_parts = zeros(len(warp_terms.REWARD_NAMES))
+        self._g1_ewma_sum = zeros(2)
+        self._g1_ewma_weight = zeros()
+        self._g1_last_terms = zeros(n, len(_TERMINATIONS), dtype=torch.bool)
+        window = getattr(
+            cfg.command_interface.reference, "transition_metric_window_steps", 200
+        )
+        self._g1_ewma_decay = 1.0 - 1.0 / float(window)
+        self._g1_wm = {
+            "root_state": zeros(n, 130),
+            "joint_state": zeros(n, 580),
+            "last_action": zeros(n, 290),
+            "reference_cursor": zeros(n, 3),
+            "sim_context": zeros(n, 33),
+            "push_flag": zeros(n, 1),
+            "proprio_history": zeros(n, 990),
+        }
+        if not cfg.wm_only_observations:
+            command = 730 if self.g1_skill is None else int(self.g1_skill.command_dim)
+            self._g1_policy = zeros(n, 990 + command)
+            self._g1_critic = zeros(n, 184 + command)
+
+        # The task model reads the library, default pose and reward settings.
+        task_type = G1TrackingTask if self.g1_skill is None else G1LatentTrackingTask
+        self.g1_task = task_type(self, torch.device(device))
+        self.g1_mdp = self.g1_task.mdp
+        self._g1_length = self.g1_library.length.to(device=device, dtype=torch.long)
+
+        large = (
+            cfg.library_host_mapped
+            or cfg.library_managed
+            or int(cfg.library_env_window or 0) > 0
+            or self.g1_library.num_rows > MAX_BODY_TABLE_ROWS
+        )
+        self._g1_ref = warp_terms.make_reference(self.g1_library, body_table=not large)
+
+        self.g1_reset_sampler = G1ResetSampler(
+            self._g1_length,
+            num_envs=n,
+            discount=cfg.reset_discount,
+            fail_share=cfg.reset_fail_share,
+        )
+        excluded = resolve_excluded_ranks(
+            self._g1_motion_names, cfg.reset_exclude_names_file or ""
+        )
+        if excluded:
+            self.g1_reset_sampler.exclude(torch.tensor(excluded, device=device))
+        self._g1_explicit = None
+        self._g1_pinned = bool(cfg.pinned_reset)
+        self._g1_write_pinned(cfg.pinned_ranks, cfg.pinned_start_frame)
+
+        self._g1_randomize_startup()
+
+        def field(name):
+            return self.scene_data.data("robot", name)
+
+        limits = robot.data.joint_pos_limits.torch[0, self._g1_joint_ids]
+        self._g1_w = {
+            "root_pose": field("root_link_pose_w").warp,
+            "root_com_vel": field("root_com_vel_w").warp,
+            "body_pose": field("body_link_pose_w").warp,
+            "body_com_vel": field("body_com_vel_w").warp,
+            "joint_pos": field("joint_pos").warp,
+            "joint_vel": field("joint_vel").warp,
+            "joint_target": field("joint_pos_target").warp,
+            "com_pos_b": robot.data.body_com_pos_b.warp,
+            "origins": self.scene_data.data("scene", "env_origins").warp,
+            "joint_ids": wp.from_torch(self._g1_joint_ids.int(), dtype=wp.int32),
+            "body_ids": wp.from_torch(self._g1_body_ids.int(), dtype=wp.int32),
+            "default_q": wp.from_torch(self.g1_default_q, dtype=wp.float32),
+            "scale": wp.from_torch(self.g1_action_scale, dtype=wp.float32),
+            "noise_width": wp.from_torch(self.g1_mdp.noise_width, dtype=wp.float32),
+            "lower": wp.from_torch(limits[:, 0].contiguous(), dtype=wp.float32),
+            "upper": wp.from_torch(limits[:, 1].contiguous(), dtype=wp.float32),
+            "soft_lower": wp.from_torch(
+                self.g1_mdp.soft_lo.contiguous(), dtype=wp.float32
+            ),
+            "soft_upper": wp.from_torch(
+                self.g1_mdp.soft_hi.contiguous(), dtype=wp.float32
+            ),
+        }
+
+    def _g1_randomize_startup(self):
+        """One friction and torso COM offset per environment, fixed afterwards."""
+        import warp as wp
+        from newton import ModelFlags
+
+        cfg = self.cfg
+        robot = self.scene["robot"]
+        ground_mu = 0.3
+        if cfg.randomize_context:
+            self.g1_context[:, 0].uniform_(0.3, 1.2)
+            width = self.g1_context.new_tensor([0.025, 0.05, 0.05])
+            self.g1_context[:, 30:33] = (
+                2 * torch.rand(self.num_envs, 3, device=self.device) - 1
+            ) * width
+        else:
+            ground_mu = float(cfg.clean_friction)
+            self.g1_context[:, 0] = ground_mu
+        torso_id = robot.find_bodies("torso_link")[0][0]
+        com = robot.data.body_com_pos_b.torch[:, torso_id].clone()
+        robot.set_coms_index(
+            coms=(com + self.g1_context[:, 30:33]).unsqueeze(1), body_ids=[torso_id]
+        )
+        manager = self.sim.backend_manager
+        model = manager.backend.model
+        mu = robot._root_view.get_attribute("shape_material_mu", model)[:, 0]
+        wp.to_torch(mu)[:] = self.g1_context[:, :1]
+        # MuJoCo combines friction with max(), so the ground is the range floor.
+        shape_body = wp.to_torch(model.shape_body)
+        wp.to_torch(model.shape_material_mu)[shape_body < 0] = ground_mu
+        manager.add_model_change(ModelFlags.SHAPE_PROPERTIES)
+        self.sim.forward()
+
+    # -- kernels ---------------------------------------------------------------
+
+    def _g1_launch(self, kernel, inputs, dim=None):
+        import warp as wp
+
+        wp.launch(
+            kernel,
+            dim=self.num_envs if dim is None else dim,
+            inputs=inputs,
+            device=self.device,
+        )
+
+    @staticmethod
+    def _g1_wp(tensor, dtype=None):
+        import warp as wp
+
+        return wp.from_torch(tensor, dtype=wp.float32 if dtype is None else dtype)
+
+    def _g1_update_cursor(self):
+        rank = self._g1_rank.long()
+        frame = self._g1_start.int() + self._g1_episode_step
+        self._g1_frame.copy_(torch.minimum(frame, self._g1_length[rank] - 1))
+
+    def _g1_update_state(self):
+        import warp as wp
+
+        from imitationlab.envs.isaaclab.tasks.mdp2.g1 import warp_terms
+
+        w, v = self._g1_w, self._g1_wp
+        lin, ang = v(self._g1_root_lin, wp.vec3), v(self._g1_root_ang, wp.vec3)
+        self._g1_launch(
+            warp_terms.g1_root_link_velocity_kernel,
+            [w["root_pose"], w["root_com_vel"], w["com_pos_b"], lin, ang],
+        )
+        self._g1_launch(
+            warp_terms.g1_extract_live_state_kernel,
+            [
+                w["root_pose"],
+                lin,
+                ang,
+                w["joint_pos"],
+                w["joint_vel"],
+                w["origins"],
+                w["joint_ids"],
+                v(self._g1_state),
+            ],
+        )
+
+    def _g1_update_body_velocity(self):
+        import warp as wp
+
+        from imitationlab.envs.isaaclab.tasks.mdp2.g1 import warp_terms
+
+        w, v = self._g1_w, self._g1_wp
+        self._g1_launch(
+            warp_terms.g1_body_link_velocity_kernel,
+            [
+                w["body_pose"],
+                w["body_com_vel"],
+                w["com_pos_b"],
+                v(self._g1_body_lin, wp.vec3),
+                v(self._g1_body_ang, wp.vec3),
+            ],
+            dim=(self.num_envs, self._g1_body_lin.shape[1]),
+        )
+
+    # -- MDP2 terms ------------------------------------------------------------
+
+    def _g1_action_term(self, action, target, mask=None):
+        self._g1_action.copy_(action)
+        self._g1_write_target()
+
+    def _g1_write_target(self):
+        from imitationlab.envs.isaaclab.tasks.mdp2.g1 import warp_terms
+
+        w, v = self._g1_w, self._g1_wp
+        self._g1_launch(
+            warp_terms.g1_action_target_kernel,
+            [
+                v(self._g1_action),
+                w["joint_ids"],
+                w["default_q"],
+                v(self.g1_context[:, 1:30]),
+                w["scale"],
+                w["joint_target"],
+            ],
+        )
+
+    def _g1_prepare_score(self):
+        """Count the step, then read the state and cursor that every score uses."""
+        self._g1_episode_step += 1
+        return self._g1_read_scoring_inputs()
+
+    def _g1_read_scoring_inputs(self):
+        self._g1_update_state()
+        self._g1_update_cursor()
+        return self._g1_frame
+
+    def _g1_term_time_out(self, frame):
+        over = self._g1_episode_step >= self.max_episode_length
+        return over & self.cfg.terminations_enabled
+
+    def _g1_term_finished(self, frame):
+        last = self._g1_length[self._g1_rank.long()] - 1
+        return (frame.long() >= last) & self.cfg.terminations_enabled
+
+    def _g1_term_failed(self, frame):
+        import warp as wp
+
+        from imitationlab.envs.isaaclab.tasks.mdp2.g1 import warp_terms
+
+        v, ref = self._g1_wp, self._g1_ref
+        self._g1_launch(
+            warp_terms.g1_tracking_failed_kernel,
+            [
+                v(self._g1_state),
+                v(self._g1_rank),
+                v(self._g1_frame),
+                ref.states,
+                ref.start,
+                ref.length,
+                v(self._g1_failed, wp.bool),
+            ],
+        )
+        return self._g1_failed & self.cfg.terminations_enabled
+
+    def _g1_reward_term(self, frame):
+        import warp as wp
+
+        from imitationlab.envs.isaaclab.tasks.mdp2.g1 import warp_terms
+
+        w, v = self._g1_w, self._g1_wp
+        self._g1_update_body_velocity()
+        self._g1_launch(
+            warp_terms.g1_reward_and_metrics_kernel,
+            [
+                v(self._g1_state),
+                v(self._g1_action),
+                v(self._g1_rank),
+                v(self._g1_frame),
+                self._g1_ref,
+                w["body_pose"],
+                v(self._g1_body_lin, wp.vec3),
+                v(self._g1_body_ang, wp.vec3),
+                w["origins"],
+                w["body_ids"],
+                w["soft_lower"],
+                w["soft_upper"],
+                float(self.cfg.reward_kernel_scale),
+                bool(self.cfg.reward_heading_velocity),
+                v(self._g1_previous_action),
+                v(self._g1_reward_parts),
+                v(self._g1_reward),
+                v(self._g1_metrics),
+            ],
+        )
+        return self._g1_reward
+
+    def _g1_post_score(self):
+        """Advance the histories: after scoring, before final observations."""
+        import warp as wp
+
+        from imitationlab.envs.isaaclab.tasks.mdp2.g1 import warp_terms
+
+        w, v = self._g1_w, self._g1_wp
+        self._g1_noise_counter += 1
+        self._g1_launch(
+            warp_terms.g1_proprio_and_shift_rings_kernel,
+            [
+                v(self._g1_state),
+                v(self._g1_action),
+                v(self.g1_context),
+                v(self._g1_rank),
+                v(self._g1_frame),
+                self._g1_ref,
+                w["default_q"],
+                w["noise_width"],
+                bool(self.cfg.observation_noise),
+                wp.uint64(self._g1_seed),
+                v(self._g1_noise_counter, wp.int32),
+                v(self.g1_states),
+                v(self.g1_actions),
+                v(self.g1_proprio),
+            ],
+        )
+
+    def _g1_draw_starts(self, mask):
+        """Ranks, start frames and return bins of the episodes starting now."""
+        from imitationlab.envs.isaaclab.envs.graph_step import counter_rng
+
+        sampler = self.g1_reset_sampler
+        if self._g1_explicit is not None:
+            ranks, frames = self._g1_explicit
+        elif self._g1_pinned:
+            ranks = self._g1_pinned_rank.long()
+            frames = self._g1_pinned_start.long()
+        else:
+
+            def draw(stream, dtype):
+                return counter_rng.uniform(
+                    self._g1_seed,
+                    stream,
+                    self._g1_env_index,
+                    self._g1_reset_counter,
+                    width=1,
+                    dtype=dtype,
+                )[:, 0]
+
+            return sampler.sample_masked(
+                draw(counter_rng.STREAM_RESET_BIN, torch.float64),
+                draw(counter_rng.STREAM_RESET_FRAME, torch.float32),
+                mask.any(),
+            )
+        return ranks, frames, sampler.bin_ids(ranks, frames)
+
+    def _g1_reset_event(self, mask, pose, com_vel, q, qd, target):
+        import warp as wp
+
+        from imitationlab.envs.isaaclab.tasks.mdp2.g1 import warp_terms
+
+        w, v = self._g1_w, self._g1_wp
+        sampler = self.g1_reset_sampler
+        sampler.end_episodes_masked(mask, self.transition.terminated.torch)
+        ranks, frames, bins = self._g1_draw_starts(mask)
+        self._g1_rank.copy_(torch.where(mask, ranks.float(), self._g1_rank))
+        self._g1_start.copy_(torch.where(mask, frames.float(), self._g1_start))
+        sampler.begin_episodes_masked(mask, ranks, frames, bins)
+        self._g1_launch(
+            warp_terms.g1_masked_reset_kernel,
+            [
+                v(mask, wp.bool),
+                v(self._g1_rank),
+                v(self._g1_start),
+                self._g1_ref,
+                w["default_q"],
+                w["noise_width"],
+                w["lower"],
+                w["upper"],
+                w["joint_ids"],
+                w["origins"],
+                w["com_pos_b"],
+                bool(self.cfg.reset_noise),
+                bool(self.cfg.randomize_context),
+                bool(self.cfg.observation_noise),
+                wp.uint64(self._g1_seed),
+                v(self._g1_reset_counter, wp.int32),
+                v(self.g1_context),
+                w["root_pose"],
+                w["root_com_vel"],
+                w["joint_pos"],
+                w["joint_vel"],
+                w["joint_target"],
+                v(self.g1_states),
+                v(self.g1_actions),
+                v(self.g1_proprio),
+                v(self._g1_previous_action),
+            ],
+        )
+        self._g1_episode_step.masked_fill_(mask, 0)
+        self._g1_action.masked_fill_(mask[:, None], 0.0)
+        self._g1_episode_metrics.masked_fill_(mask[:, None], 0.0)
+        self._g1_episode_steps.masked_fill_(mask, 0.0)
+
+    def _after_evaluate(self):
+        """Return accounting and logs, before the ended worlds reset."""
+        super()._after_evaluate()
+        transition = self.transition
+        done = transition.done.torch
+        order = [self._termination_names.index(name) for name in _TERMINATIONS]
+        flags = transition.termination_terms.torch
+        for column, source in enumerate(order):
+            self._g1_last_terms[:, column].copy_(flags[:, source])
+        self.g1_reset_sampler.accumulate(transition.rewards.torch)
+
+        self._g1_log_parts.copy_(self._g1_reward_parts.mean(0))
+        self._g1_episode_metrics.add_(self._g1_metrics)
+        self._g1_episode_steps.add_(1.0)
+        count = done.sum()
+        means = (
+            self._g1_episode_metrics / self._g1_episode_steps.clamp_min(1.0)[:, None]
+        )
+        ended = torch.where(done[:, None], means, 0.0).sum(0) / count.clamp_min(1)
+        self._g1_log_metrics.copy_(torch.where(count > 0, ended, self._g1_log_metrics))
+        active = ~done
+        decay = self._g1_ewma_decay
+        self._g1_ewma_sum.mul_(decay).add_(
+            torch.where(active[:, None], self._g1_metrics[:, :2], 0.0).sum(0)
+        )
+        self._g1_ewma_weight.mul_(decay).add_(active.sum())
+
+    # -- observations ----------------------------------------------------------
+
+    def _g1_obs_root_state(self):
+        """Fill every ``wm`` buffer; the other ``wm`` terms follow and read them."""
+        import warp as wp
+
+        from imitationlab.envs.isaaclab.tasks.mdp2.g1 import warp_terms
+
+        v = self._g1_wp
+        self._g1_update_cursor()
+        self._g1_launch(
+            warp_terms.g1_wm_obs_kernel,
+            [
+                v(self.g1_states),
+                v(self.g1_actions),
+                v(self.g1_proprio),
+                v(self._g1_rank),
+                v(self._g1_frame),
+                v(self._g1_episode_step, wp.int32),
+                v(self.g1_context),
+                *(v(buffer, wp.float32) for buffer in self._g1_wm.values()),
+            ],
+            dim=(self.num_envs, 10),
+        )
+        return self._g1_wm["root_state"]
+
+    def _g1_obs_wm(self, name):
+        return self._g1_wm[name]
+
+    def _g1_command(self):
+        return self.g1_task.goal(
+            self._g1_state, self._g1_rank.long(), self._g1_frame.long()
+        ).float()
+
+    def _g1_obs_policy(self):
+        from imitationlab.envs.isaaclab.tasks.mdp2.g1 import warp_terms
+
+        v = self._g1_wp
+        self._g1_update_cursor()
+        if self.g1_skill is None:
+            self._g1_launch(
+                warp_terms.g1_policy_explicit_kernel,
+                [
+                    v(self.g1_proprio),
+                    v(self._g1_rank),
+                    v(self._g1_frame),
+                    self._g1_ref,
+                    v(self._g1_policy),
+                ],
+                dim=(self.num_envs, 10),
+            )
+        else:
+            self._g1_update_state()
+            self._g1_launch(
+                warp_terms.g1_policy_latent_kernel,
+                [
+                    v(self.g1_proprio),
+                    v(self._g1_command().contiguous()),
+                    v(self._g1_policy),
+                ],
+                dim=self._g1_policy.shape,
+            )
+        return self._g1_policy
+
+    def _g1_obs_critic(self):
+        from imitationlab.envs.isaaclab.tasks.mdp2.g1 import warp_terms
+
+        v = self._g1_wp
+        self._g1_update_cursor()
+        self._g1_update_state()
+        head = [
+            v(self._g1_state),
+            v(self.g1_context),
+            v(self._g1_rank),
+            v(self._g1_frame),
+            self._g1_ref,
+            self._g1_ref.chain,
         ]
-    }
-    scene.robot = robot
-    physics = NewtonCfg(
-        solver_cfg=MJWarpSolverCfg(
-            njmax=500,
-            nconmax=128,
-            cone="pyramidal",
-            integrator="implicitfast",
-            use_mujoco_contacts=True,
-        ),
-        num_substeps=4,
+        if self.g1_skill is None:
+            self._g1_launch(
+                warp_terms.g1_critic_explicit_kernel,
+                [*head, v(self._g1_critic)],
+                dim=(self.num_envs, 10),
+            )
+        else:
+            self._g1_launch(
+                warp_terms.g1_critic_latent_kernel,
+                [*head, v(self._g1_command().contiguous()), v(self._g1_critic)],
+            )
+        return self._g1_critic
+
+    # -- lifecycle -------------------------------------------------------------
+
+    def _g1_drop_graphs(self):
+        """Capture again at the next step: a graph holds its seed and branches."""
+        self._runs = self._step_graph = None
+        self.num_graphs = 0
+
+    def reset(self, seed=None, options=None):
+        if seed is not None:
+            from isaaclab.utils.seed import configure_seed
+
+            seed = configure_seed(seed)
+            if seed != self._g1_seed:
+                self._g1_drop_graphs()
+            self._g1_seed = int(seed)
+            self._g1_noise_counter.zero_()
+            self._g1_reset_counter.zero_()
+        obs, extras = super().reset(seed, options)
+        self._g1_publish_log()
+        return obs, extras
+
+    def step(self, action):
+        obs, reward, terminated, truncated, extras = super().step(action)
+        self._g1_publish_log()
+        # The transition buffers are overwritten by the next step.
+        return obs, reward.clone(), terminated.clone(), truncated.clone(), extras
+
+    def _g1_publish_log(self):
+        from imitationlab.envs.isaaclab.tasks.mdp2.g1 import warp_terms
+
+        log = self.extras["log"]
+        metrics = self._g1_log_metrics.clone()
+        parts = self._g1_log_parts.clone()
+        for column, name in enumerate(warp_terms.METRIC_NAMES):
+            log[f"Metrics/reference/{name}"] = metrics[column]
+        for column, name in enumerate(warp_terms.REWARD_NAMES):
+            log[f"Reward/{name}"] = parts[column]
+        weight = self._g1_ewma_weight.clone()
+        health = self._g1_ewma_sum / weight.clamp_min(1.0)
+        log["TrainHealth/mpjpe_l_mm_transition_ewma"] = health[0]
+        log["TrainHealth/mpjpe_g_mm_transition_ewma"] = health[1]
+        log["TrainHealth/transition_ewma_weight"] = weight
+
+    # -- the public env contract ----------------------------------------------
+
+    @property
+    def terminal_observation_is_post_step(self) -> bool:
+        """True; the qualification tools read this before they touch the env.
+
+        They need the policy and critic groups, which ``wm_only_observations``
+        removes, so the read itself refuses that mode.
+        """
+        if self.cfg.wm_only_observations:
+            raise ValueError(
+                "Environment qualification needs every observation group; run it "
+                "with env.wm_only_observations=false."
+            )
+        return True
+
+    @property
+    def robot(self):
+        return self.scene["robot"]
+
+    @property
+    def max_episode_length(self) -> int:
+        return self.cfg.max_episode_length
+
+    @property
+    def g1_reward_parts(self) -> dict[str, torch.Tensor]:
+        from imitationlab.envs.isaaclab.tasks.mdp2.g1 import warp_terms
+
+        return {
+            name: self._g1_reward_parts[:, column]
+            for column, name in enumerate(warp_terms.REWARD_NAMES)
+        }
+
+    def g1_cursor(self):
+        self._g1_update_cursor()
+        return self._g1_rank.long(), self._g1_frame.long()
+
+    def g1_state(self):
+        self._g1_update_state()
+        return self._g1_state.clone()
+
+    def g1_body_state_w(self):
+        self._g1_update_body_velocity()
+        ids = self._g1_body_ids
+        pose = self.robot.data.body_link_pose_w.torch[:, ids]
+        return (
+            pose[..., :3] - self.scene.env_origins[:, None],
+            pose[..., [6, 3, 4, 5]],
+            self._g1_body_lin[:, ids],
+            self._g1_body_ang[:, ids],
+        )
+
+    def g1_reference_body_state_w(self, rank=None, frame=None):
+        from isaaclab.utils.math import quat_from_matrix
+
+        current_rank, current_frame = self.g1_cursor()
+        rank = current_rank if rank is None else rank
+        frame = current_frame if frame is None else frame
+        ref = self.g1_library.gather(rank, frame)
+        return (
+            ref.body_pos,
+            quat_from_matrix(ref.body_rot)[..., [3, 0, 1, 2]],
+            ref.body_lin_vel,
+            ref.body_ang_vel,
+        )
+
+    def expert_trajectory_motion_names(self) -> tuple[str, ...]:
+        return self._g1_motion_names
+
+    def last_termination_terms(self) -> dict[str, torch.Tensor]:
+        return {
+            name: self._g1_last_terms[:, column]
+            for column, name in enumerate(_TERMINATIONS)
+        }
+
+    def make_eval_probe(self, wm, run_dir):
+        """``wm.eprobe_share``: the evaluation probe of a WMBPTT run on this env."""
+        if self.g1_skill is not None:
+            raise ValueError(
+                "wm.eprobe_share sweeps the explicit-goal policy; the latent env "
+                "has no probe."
+            )
+        if self.cfg.pinned_reset:
+            raise ValueError(
+                "wm.eprobe_share focuses the sampled resets; pinned_reset samples none."
+            )
+        from imitationlab.evaluation.world_model.g1_eval_probe import EvalProbe
+
+        return EvalProbe(self, wm, run_dir)
+
+    def _g1_write_pinned(self, ranks, start_frame):
+        clips = int(self._g1_length.numel())
+        if int(start_frame) < 0:
+            raise ValueError("pinned_start_frame must not be negative.")
+        if ranks is None:
+            chosen = self._g1_env_index % clips
+        else:
+            values = torch.as_tensor(list(ranks), device=self.device, dtype=torch.long)
+            if values.numel() == 0 or bool(((values < 0) | (values >= clips)).any()):
+                raise ValueError(f"Pinned ranks must lie in [0, {clips}).")
+            chosen = values[self._g1_env_index % values.numel()]
+        self._g1_pinned_rank.copy_(chosen)
+        self._g1_pinned_start.copy_(
+            torch.clamp(self._g1_length[chosen] - 1, max=int(start_frame))
+        )
+
+    def set_pinned_selection(self, ranks, start_frame: int = 0) -> None:
+        """Start the episodes of later resets at ``ranks`` and ``start_frame``."""
+        self._g1_write_pinned(ranks, start_frame)
+        if not self._g1_pinned:
+            self._g1_pinned = True
+            self._g1_drop_graphs()
+
+    def reset_to_reference(self, ranks, frames=None):
+        """Reset every env at the given (rank, local frame); returns ``reset()``'s.
+
+        It is the ordinary full reset, so noise, context and observations follow
+        the cfg; only the starts are given.
+        """
+        n = self.num_envs
+        ranks = torch.as_tensor(ranks, device=self.device, dtype=torch.long)
+        frames = (
+            torch.zeros_like(ranks)
+            if frames is None
+            else torch.as_tensor(frames, device=self.device, dtype=torch.long)
+        )
+        if ranks.shape != (n,) or frames.shape != (n,):
+            raise ValueError(f"reset_to_reference needs {n} ranks and frames.")
+        lengths = self._g1_length
+        if bool(((ranks < 0) | (ranks >= lengths.numel())).any()):
+            raise ValueError("reset_to_reference: a rank outside the bank.")
+        if bool(((frames < 0) | (frames > lengths[ranks] - 2)).any()):
+            raise ValueError("reset_to_reference: a start needs a following frame.")
+        self._g1_explicit = (ranks, frames)
+        try:
+            return self.reset()
+        finally:
+            self._g1_explicit = None
+
+    def g1_action_target(self, action: torch.Tensor) -> torch.Tensor:
+        """Joint position targets of ``action``, in ``G1_ISAACLAB_JOINT_NAMES`` order."""
+        return (
+            self.g1_default_q + self.g1_context[:, 1:30] + self.g1_action_scale * action
+        )
+
+    def g1_apply_action(self, action: torch.Tensor) -> None:
+        self._g1_action.copy_(action)
+        self.robot.set_joint_position_target_index(
+            target=self.g1_action_target(self._g1_action),
+            joint_ids=self._g1_joint_ids,
+        )
+
+    def g1_set_cursor(self, ranks, frames, episode_length) -> None:
+        self._g1_rank.copy_(ranks)
+        self.episode_length_buf = episode_length
+        self._g1_episode_step.copy_(episode_length)
+        self._g1_start.copy_(frames - episode_length)
+        self._g1_update_cursor()
+
+    def g1_evaluate_terminations(self):
+        """``(terminated, truncated)`` of the current state, without side effects."""
+        frame = self._g1_read_scoring_inputs()
+        truncated = self._g1_term_time_out(frame) | self._g1_term_finished(frame)
+        return self._g1_term_failed(frame).clone(), truncated
+
+
+def _match(table: dict[str, float], name: str) -> float:
+    import re
+
+    return next(
+        value for pattern, value in table.items() if re.fullmatch(pattern, name)
     )
-    return MDP2RLEnvCfg(
-        scene=scene,
-        sim=sim.SimulationCfg(dt=CONTROL_DT, physics=physics),
-        decimation=1,
-        task=_task(_load_clip(Path(bank))),
-        capture=capture,
-        compute_final_obs=True,
+
+
+@functools.cache
+def _env_class() -> type:
+    from imitationlab.envs.isaaclab.envs.mdp2 import TrackingEnv
+
+    return type(
+        "G1TrackingEnv",
+        (_G1TrackingMixin, TrackingEnv),
+        {"__module__": __name__, "__doc__": _G1TrackingMixin.__doc__},
     )
+
+
+def __getattr__(name: str) -> Any:
+    if name == "G1TrackingEnv":
+        return _env_class()
+    if name == "ImitationG1EnvCfg":
+        from imitationlab.envs.isaaclab.tasks.mdp2.g1.cfg import ImitationG1EnvCfg
+
+        return ImitationG1EnvCfg
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def make_imitation_g1_v1(cfg=None, **kwargs):
+    """Gym entry point of ``imitation-g1-v1``."""
+    if cfg is None:
+        from imitationlab.envs.isaaclab.tasks.mdp2.g1.cfg import ImitationG1EnvCfg
+
+        cfg = ImitationG1EnvCfg()
+    return _env_class()(cfg, **kwargs)
+
+
+def build_cfg(bank: str, num_envs: int, *, capture: bool = True):
+    """The default config on one clip manifest or reference-array directory."""
+    from pathlib import Path
+
+    from imitationlab.envs.isaaclab.tasks.mdp2.g1.cfg import ImitationG1EnvCfg
+
+    cfg = ImitationG1EnvCfg()
+    cfg.scene.num_envs = int(num_envs)
+    if Path(bank).is_dir():
+        cfg.data.reference_arrays_dir = str(bank)
+        cfg.data.manifest = None
+    else:
+        cfg.data.manifest = str(bank)
+    cfg.step_mode = "graph" if capture else "eager"
+    return cfg

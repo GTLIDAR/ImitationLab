@@ -12,6 +12,9 @@ textually (see ``scripts/data/convert_bones_seed_full.py``), so keep the
 assignments as plain literals.
 """
 
+from imitationlab.envs.isaaclab.task_model.g1_kinematics import (
+    G1_EE_BODY_NAMES as _G1_EE_BODY_NAMES,
+)
 from imitationlab.envs.isaaclab.assets.robots.unitree import (
     UNITREE_G1_29DOF_SDK_JOINT_NAMES,
 )
@@ -112,12 +115,7 @@ G1_TRACKED_BODY_NAMES: list[str] = [
     "right_wrist_yaw_link",
 ]
 
-G1_EE_BODY_NAMES: list[str] = [
-    "left_ankle_roll_link",
-    "right_ankle_roll_link",
-    "left_wrist_yaw_link",
-    "right_wrist_yaw_link",
-]
+G1_EE_BODY_NAMES: list[str] = list(_G1_EE_BODY_NAMES)
 
 # The four end-effectors plus the pelvis.
 G1_KEYPOINT5_BODY_NAMES: list[str] = [

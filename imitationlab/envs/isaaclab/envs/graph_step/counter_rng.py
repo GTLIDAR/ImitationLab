@@ -24,6 +24,11 @@ import torch
 _MASK64 = (1 << 64) - 1
 
 
+# Streams of the G1 episode starts. Changing a value changes the random draws.
+STREAM_RESET_BIN = 1
+STREAM_RESET_FRAME = 2
+
+
 def _signed(value: int) -> int:
     """An unsigned 64-bit constant as the int64 with the same bits."""
     value &= _MASK64

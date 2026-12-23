@@ -768,12 +768,32 @@ class WorldModelLearner(AlgorithmRuntime[WMBPTTTrainerConfig]):
     ) -> None:
         """What the step really reached. Where an episode ended, the rows of ``obs``
         are already the next episode's, so the env publishes the true post-step rows
-        in ``final_obs``, batched, before the reset overwrites them."""
+        in ``final_obs``, before the reset overwrites them.
+
+        ``final_obs`` is either compact, ``{"_env_ids": ids, "obs": rows of ids}``,
+        or full width, the observation groups of every env, of which only the rows
+        of ``done`` belong to this step. The full-width form is read with masks
+        and no host sync."""
         wm = self.config.wm
         final = extras.get("final_obs") if isinstance(extras, dict) else None
         ended = None
+        full_width = (
+            final is not None
+            and "_env_ids" not in final
+            and self.task.obs_group in final
+        )
         if final is None:
             self._unpublished_ends += done.sum()
+        elif full_width:
+            ended = self.task.read_obs(final[self.task.obs_group])
+            if wm.fit_terminal_transitions:
+                finite = torch.isfinite(ended["state"]).all(-1)
+                stats["wm/terminal_nonfinite"].append((done & ~finite).sum().float())
+                self.replay.set_terminal(
+                    torch.arange(done.numel(), device=done.device),
+                    ended["state"],
+                    done & finite & ~ended["push"],
+                )
         else:
             ids = final["_env_ids"].long()
             ended = self.task.read_obs(final["obs"][self.task.obs_group])
@@ -791,7 +811,10 @@ class WorldModelLearner(AlgorithmRuntime[WMBPTTTrainerConfig]):
                 after["state"].contiguous(),
                 after["push"],
             )  # one layout, for the compiled features
-            if ended is not None:
+            if full_width:
+                state = torch.where(done[:, None], ended["state"], state)
+                push = torch.where(done, ended["push"], push)
+            elif ended is not None:
                 state = state.index_copy(0, ids, ended["state"])
                 push = push.index_copy(0, ids, ended["push"])
             keep = (
@@ -799,7 +822,7 @@ class WorldModelLearner(AlgorithmRuntime[WMBPTTTrainerConfig]):
                 & torch.isfinite(state).all(-1)
                 & torch.isfinite(rows["state"]).all(-1)
             )
-            if final is not None and "valid" in final:
+            if not full_width and final is not None and "valid" in final:
                 keep[ids] &= final["valid"]
             self._update_wm_norms((rows["state"], state, action, rows["context"]), keep)
 

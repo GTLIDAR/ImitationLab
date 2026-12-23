@@ -10,8 +10,9 @@ consumption. ``IMITATIONLAB_ENV_COLLECT_FASTPATH`` selects them:
 - a comma-separated list of the names in :data:`FEATURES`: only those, for
   bisecting.
 
-The collection equivalence test runs ``0`` and ``1`` against one recorded
-physics trace and compares every rollout tensor. The value is read once, at
+The MDP2 environment has no switches of its own; the TorchRL adapter reads
+``spec_zero``, ``terminal_swap`` and ``read_done``. The other names are accepted
+and have no effect on the environment. The value is read once, at
 import, so set it before the process starts. :func:`describe` is the resolved
 state that entrypoints log and record.
 """
@@ -32,7 +33,7 @@ FEATURES: tuple[str, ...] = (
     # Reset reference rows: one fused gather of the packed resident backing.
     "reset_gather",
     # Index-based, out-of-place terminal-observation swap (no mask gathers,
-    # no defensive observation copies). ImitationRLEnv only.
+    # no defensive observation copies). Envs with batched ``final_obs`` only.
     "terminal_swap",
     # Terminal observations: one gather instead of gather + clone.
     "terminal_gather",

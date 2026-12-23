@@ -16,7 +16,7 @@ export workflows.
 | Requirement | Details |
 | --- | --- |
 | Operating system | Linux x86-64. The Isaac Lab environment targets glibc 2.35 or newer |
-| GPU | Training requires an NVIDIA GPU and a driver compatible with the CUDA 13.0 PyTorch build |
+| GPU | Training requires an NVIDIA GPU and a driver compatible with the CUDA 13.2 PyTorch build |
 | Pixi | [Pixi](https://pixi.sh/latest/installation/) 0.83 or newer |
 | Disk | Several tens of gigabytes for the simulation stack and package cache |
 

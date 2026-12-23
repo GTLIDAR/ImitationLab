@@ -85,6 +85,14 @@ G1_TRACKED_BODY_NAMES: tuple[str, ...] = (
     "right_wrist_yaw_link",
 )
 
+#: The four end effectors, all of them tracked bodies.
+G1_EE_BODY_NAMES: tuple[str, ...] = (
+    "left_ankle_roll_link",
+    "right_ankle_roll_link",
+    "left_wrist_yaw_link",
+    "right_wrist_yaw_link",
+)
+
 
 def _rpy_matrix(roll: float, pitch: float, yaw: float) -> Tensor:
     """URDF fixed-axis rpy: R = Rz(yaw) Ry(pitch) Rx(roll)."""

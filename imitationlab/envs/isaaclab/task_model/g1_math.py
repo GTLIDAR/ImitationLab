@@ -577,6 +577,11 @@ class G1ReferenceLibrary:
     #: ``map_reference``): they take no device memory.
     file_mapped: bool = False
 
+    @property
+    def num_trajectories(self) -> int:
+        """Clips in the bank."""
+        return int(len(self.length))
+
     def resident_bytes(self) -> int:
         """Bytes of the rows and tables on the device; a host-mapped or managed bank's
         rows live in host memory (managed: migrating as read) and count 0 here."""

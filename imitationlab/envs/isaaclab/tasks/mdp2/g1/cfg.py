@@ -1,0 +1,315 @@
+"""Configuration of ``imitation-g1-v1`` on the native MDP2 runtime.
+
+The MDP is reimplemented from zita-ch/supermimic_vibed 0525a23 (MIT): rewards
+and terminations score the next reference frame, the explicit goal contains
+velocities, and resets use the return-normalized distribution of
+:class:`~imitationlab.envs.isaaclab.contracts.g1_reset_sampling.G1ResetSampler`.
+
+Fields are selections: a class default, a Hydra ``env.*`` override, or a
+launcher argument. ``__post_init__`` declares the fixed protocol and performs no
+IO. :meth:`ImitationG1EnvCfg.resolve` derives everything that follows from the
+final field values and is called once by the environment constructor.
+
+Importing this module imports Isaac Lab; the package ``__init__`` does not.
+"""
+
+from __future__ import annotations
+
+from dataclasses import MISSING
+from typing import Any
+
+import isaaclab.sim as sim_utils
+from isaaclab.assets import ArticulationCfg, AssetBaseCfg
+from isaaclab.scene import InteractiveSceneCfg
+from isaaclab.utils import configclass
+from isaaclab_isaacsim.sim.schemas import PhysxRigidBodyCfg
+from isaaclab_newton.physics import MJWarpSolverCfg, NewtonCfg
+from isaaclab_newton.sim.schemas import NewtonArticulationCfg
+from isaaclab_tasks.utils import PresetCfg
+
+from imitationlab.envs.isaaclab.assets.unitree_g1.config import (
+    UNITREE_G1_29DOF_MIMIC_CFG,
+    unitree_g1_29dof_usd_articulation_cfg,
+)
+from imitationlab.envs.isaaclab.envs.mdp2 import TrackingEnvCfg
+from imitationlab.envs.isaaclab.tasks.manager_based.imitation._resolve import (
+    coerce_declared_types,
+    resolve_remaining_presets,
+)
+from imitationlab.envs.isaaclab.tasks.manager_based.imitation.command_interface import (
+    CommandInterfaceCfg,
+    ReferenceChannelCfg,
+    ReferenceSelectionPreset,
+)
+from imitationlab.envs.isaaclab.tasks.manager_based.imitation.config.g1.common.constants import (
+    G1_29DOF_DATASET_BODY_NAMES,
+    G1_29DOF_ISAACLAB_JOINT_NAMES,
+    G1_EE_BODY_NAMES,
+    G1_KEYPOINT5_BODY_NAMES,
+    G1_TRACKED_BODY_NAMES,
+)
+from imitationlab.envs.isaaclab.tasks.manager_based.imitation.motion_data import (
+    MotionDataCfg,
+    ResolvedMotionData,
+)
+
+CONTROL_STEP_DT = 0.02
+STEP_MODES = ("graph", "masked", "eager")
+
+
+def _replica_physics() -> NewtonCfg:
+    return NewtonCfg(
+        solver_cfg=MJWarpSolverCfg(
+            njmax=500,
+            nconmax=128,
+            cone="pyramidal",
+            integrator="implicitfast",
+            use_mujoco_contacts=True,
+        ),
+        num_substeps=4,
+    )
+
+
+@configclass
+class G1PhysicsCfg(PresetCfg):
+    """The familiar Newton selector preserves this recipe's fixed physics."""
+
+    default = _replica_physics()
+    newton_mjwarp = _replica_physics()
+
+
+@configclass
+class G1SceneCfg(InteractiveSceneCfg):
+    """A flat plane, the robot and a dome light; no sensors."""
+
+    ground = AssetBaseCfg(prim_path="/World/ground", spawn=sim_utils.GroundPlaneCfg())
+    robot: ArticulationCfg = MISSING
+    sky_light = AssetBaseCfg(
+        prim_path="/World/skyLight",
+        spawn=sim_utils.DomeLightCfg(intensity=750.0),
+    )
+
+
+@configclass
+class ImitationG1EnvCfg(TrackingEnvCfg):
+    """``imitation-g1-v1``: explicit or frozen-encoder commands on one MDP."""
+
+    scene: G1SceneCfg = G1SceneCfg(num_envs=4096, env_spacing=0.0)
+    sim: sim_utils.SimulationCfg = sim_utils.SimulationCfg(
+        dt=CONTROL_STEP_DT, physics=G1PhysicsCfg()
+    )
+    task = None
+    """Built by the environment from its own terms; leave unset."""
+    decimation: int = 1
+    episode_length_s: float = 10.0
+    is_finite_horizon: bool = False
+    seed: int | None = None
+    log_dir: str | None = None
+    compute_final_obs: bool = True
+
+    # -- control step --
+    # "graph" replays the step as CUDA graphs. "masked" and "eager" run the same
+    # kernels eagerly; the random numbers are the same in all three.
+    step_mode: str = "graph"
+
+    # -- motion data --
+    data: MotionDataCfg = MotionDataCfg()
+    reference_joint_names: list[str] = G1_29DOF_ISAACLAB_JOINT_NAMES.copy()
+    target_joint_names: list[str] = G1_29DOF_ISAACLAB_JOINT_NAMES.copy()
+    reference_body_names: list[str] = G1_29DOF_DATASET_BODY_NAMES.copy()
+    mpjpe_metric_body_names: list[str] = G1_TRACKED_BODY_NAMES.copy()
+    resolved_data: ResolvedMotionData | None = None
+    """The concrete dataset layout. An OUTPUT: never configure this."""
+
+    # -- declared reference interface (the env and the pretrainer read it) --
+    command_interface: CommandInterfaceCfg = CommandInterfaceCfg(
+        reference=ReferenceChannelCfg(
+            anchor_body_name="pelvis",
+            joint_names=G1_29DOF_ISAACLAB_JOINT_NAMES.copy(),
+            mpjpe_body_names=G1_TRACKED_BODY_NAMES.copy(),
+            ee_body_names=G1_EE_BODY_NAMES.copy(),
+            keypoint_body_names=G1_KEYPOINT5_BODY_NAMES.copy(),
+            selection=ReferenceSelectionPreset(),
+        )
+    )
+
+    # -- expert macro window (skill-encoder pretraining) --
+    expert_macro_state_terms: list[str] | None = [
+        "expert_motion_qpos",
+        "expert_anchor_pos_b",
+        "expert_anchor_ori_b",
+    ]
+    expert_macro_frame_stride: int = 1
+    expert_macro_anchor_mode: str = "robot"
+    expert_macro_rollout_anchor_mode: str = "inherit"
+    expert_macro_origin: str = "xy"
+    expert_macro_heading: str = "twist"
+    skill_rollout_anchor: str = "robot"
+    expert_macro_anchor_walk_std: float = 0.0
+    expert_macro_anchor_walk_max: float = 0.1
+    expert_macro_anchor_jitter: float = 0.0
+    expert_macro_anchor_jump_prob: float = 0.0
+    expert_macro_anchor_jump: float = 0.0
+    achieved_ring_capacity: int = 0
+
+    # -- distributed --
+    distributed_reference_sampling: bool = False
+    data_parallel_world_size: int = 1
+
+    # -- reset and randomization --
+    pinned_reset: bool = False
+    """Start where ``pinned_ranks`` and ``pinned_start_frame`` say, not where the
+    return-based sampler draws."""
+    pinned_ranks: list[int] | None = None
+    """Env ``i`` plays ``ranks[i % len]``; None plays clip ``i % num_trajectories``."""
+    pinned_start_frame: int = 0
+    terminations_enabled: bool = True
+    """Off: nothing terminates, times out or auto-resets (full-horizon evaluation)."""
+    reset_noise: bool = True
+    observation_noise: bool = True
+    randomize_context: bool = True
+    clean_friction: float = 1.0
+    wm_only_observations: bool = False
+    """Compute only the ``wm`` group. WMBPTT reads nothing else."""
+    reset_discount: float = 0.99
+    reset_fail_share: float = 0.0
+    reset_exclude_names_file: str | None = None
+    persist_reset_stats: bool = False
+    """Keep the reset sampler's statistics in resume checkpoints (WMBPTT only)."""
+    reward_kernel_scale: float = 1.0
+    reward_heading_velocity: bool = False
+
+    # -- reference bank storage --
+    library_host_mapped: bool = False
+    library_managed: bool = False
+    library_host_shared: bool = False
+    library_shared_file: str | None = None
+    library_env_window: int = 0
+    """Accepted for recipe compatibility. The Warp terms read the bank directly,
+    so no per-env chunk is held; values are the same."""
+    graph_reference_source: str = "library"
+    """Accepted for recipe compatibility; reference rows always come from the library."""
+
+    # -- frozen command encoder (fsq and spectral interfaces) --
+    skill_encoder_path: str | None = None
+    skill_encoder_mode: str = "deterministic"
+    skill_encoder_sha256: str | None = None
+
+    def __post_init__(self):
+        robot = unitree_g1_29dof_usd_articulation_cfg(UNITREE_G1_29DOF_MIMIC_CFG)
+        robot.prim_path = "{ENV_REGEX_NS}/Robot"
+        robot.spawn.activate_contact_sensors = False
+        robot.spawn.articulation_props = [
+            NewtonArticulationCfg(self_collision_enabled=False)
+        ]
+        robot.spawn.rigid_props = {
+            "/.*": [
+                PhysxRigidBodyCfg(
+                    disable_gravity=False, linear_damping=0.0, angular_damping=0.0
+                )
+            ]
+        }
+        self.scene.robot = robot
+        self.scene.env_spacing = 0.0
+        self.sim.render_interval = self.decimation
+        self.data.reference_prefetch_mode = "next"
+
+    def play_mode(self) -> None:
+        """At most 50 worlds, without observation noise."""
+        self.scene.num_envs = min(self.scene.num_envs, 50)
+        self.observation_noise = False
+
+    @property
+    def max_episode_length(self) -> int:
+        """Control steps until a time-out."""
+        step_dt = float(self.sim.dt) * int(self.decimation)
+        # The tolerance keeps 10 s / 0.02 s at 500 despite float division.
+        return int(-(-(float(self.episode_length_s) / step_dt - 1e-6) // 1))
+
+    def resolve(self) -> None:
+        """Derive every override-dependent field; called by the env constructor.
+
+        Fails on a bad data source, a setting the fixed protocol does not accept
+        or a skill encoder that differs from the pinned weights.
+        """
+        resolve_remaining_presets(self)
+        coerce_declared_types(self)
+        if self.step_mode not in STEP_MODES:
+            raise ValueError(f"step_mode must be one of {STEP_MODES}.")
+        # The frozen encoder runs in eager Torch, outside CUDA graphs.
+        self.capture = self.step_mode == "graph" and not self.skill_encoder_path
+        self.sim.render_interval = int(self.decimation)
+        self.resolved_data = self.data.resolve(
+            sim_dt=float(self.sim.dt),
+            decimation=int(self.decimation),
+            joint_names=list(self.reference_joint_names),
+            canonical_joint_names=list(self.target_joint_names),
+        )
+        interface = self.command_interface
+        interface.reference.joint_names = list(self.target_joint_names)
+        interface.reference.mpjpe_body_names = list(self.mpjpe_metric_body_names)
+        interface.resolve()
+        self._check_protocol()
+        if self.skill_encoder_path:
+            self._bind_skill_encoder()
+
+    def _check_protocol(self) -> None:
+        physics: Any = self.sim.physics
+        if not isinstance(physics, NewtonCfg):
+            raise ValueError(
+                "imitation-g1-v1 requires the Newton/MJWarp physics protocol."
+            )
+        if abs(self.sim.dt - CONTROL_STEP_DT) > 1e-9 or self.decimation != 1:
+            raise ValueError("imitation-g1-v1 requires sim.dt=0.02 and decimation=1.")
+        expected = _replica_physics()
+        if physics.num_substeps != expected.num_substeps:
+            raise ValueError("imitation-g1-v1 requires four Newton physics substeps.")
+        for name in ("njmax", "nconmax", "cone", "integrator", "use_mujoco_contacts"):
+            actual = getattr(physics.solver_cfg, name)
+            required = getattr(expected.solver_cfg, name)
+            if actual != required:
+                raise ValueError(
+                    f"imitation-g1-v1 requires solver {name}={required!r}, got {actual!r}."
+                )
+        if not 0.0 <= self.reset_fail_share < 1.0:
+            raise ValueError("reset_fail_share must lie in [0, 1).")
+        if not self.reward_kernel_scale > 0.0:
+            raise ValueError("reward_kernel_scale must be positive.")
+        if self.graph_reference_source not in ("arrays", "library"):
+            raise ValueError("graph_reference_source must be 'arrays' or 'library'.")
+        if self.pinned_reset:
+            for active, name in (
+                (self.reset_fail_share > 0.0, "reset_fail_share"),
+                (bool(self.reset_exclude_names_file), "reset_exclude_names_file"),
+                (self.reward_kernel_scale != 1.0, "reward_kernel_scale"),
+                (self.reward_heading_velocity, "reward_heading_velocity"),
+                (self.persist_reset_stats, "persist_reset_stats"),
+            ):
+                if active:
+                    raise ValueError(
+                        f"A pinned_reset readout samples no resets and scores the "
+                        f"task's own kernels; leave {name} at its default."
+                    )
+
+    def _bind_skill_encoder(self) -> None:
+        """Pin the frozen encoder's weights hash; refuse a mismatched pin."""
+        import torch
+
+        from imitationlab.envs.isaaclab.task_model.g1_task import FrozenSkillEncoder
+
+        skill = FrozenSkillEncoder(
+            self.skill_encoder_path,
+            torch.device("cpu"),
+            latent_mode=self.skill_encoder_mode,
+        )
+        if (
+            self.skill_encoder_sha256
+            and self.skill_encoder_sha256 != skill.weights_sha256
+        ):
+            raise ValueError(
+                "The skill encoder SHA-256 does not match the pinned weights."
+            )
+        self.skill_encoder_sha256 = skill.weights_sha256
+
+
+__all__ = ["G1PhysicsCfg", "G1SceneCfg", "ImitationG1EnvCfg"]

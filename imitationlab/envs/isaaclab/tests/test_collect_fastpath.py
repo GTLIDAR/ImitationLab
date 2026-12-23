@@ -1,9 +1,4 @@
-"""Unit checks that each collection fast path returns the original tensors.
-
-The end-to-end check (eager vs fast collection from a mature checkpoint, with
-one recorded physics trace) is ``test_collect_fastpath_equivalence.py``; these
-pin the individual replacements without a simulator.
-"""
+"""The collection fast paths of the TorchRL adapter return the original tensors."""
 
 from __future__ import annotations
 
@@ -23,14 +18,6 @@ from imitationlab.envs.isaaclab.envs.torchrl_adapter import (
     IsaacLabVecGymEnvTransform,
     _zero_from_spec,
     attach_terminal_obs_reader,
-)
-from imitationlab.envs.isaaclab.envs.expert_data_plane import (
-    _WXYZ_TO_XYZW,
-    _convert_reference_quats_to_xyzw,
-)
-from imitationlab.envs.isaaclab.tasks.manager_based.imitation.mdp.commands import timer
-from imitationlab.envs.isaaclab.tasks.manager_based.imitation.mdp.commands.reference import (
-    _zero_rows,
 )
 
 N = 6
@@ -69,38 +56,6 @@ def test_switches_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
     }
     with pytest.raises(ValueError, match="unknown fast paths"):
         collect_fastpath._parse("reset_gather,warp_speed")
-
-
-def _timer_term(low_seconds: float) -> SimpleNamespace:
-    calls: list[str] = []
-    return SimpleNamespace(
-        cfg=SimpleNamespace(resampling_time_range=(low_seconds, low_seconds)),
-        time_left=torch.full((3,), 5.0),
-        _update_metrics=lambda: calls.append("metrics"),
-        _update_command=lambda: calls.append("command"),
-        calls=calls,
-    )
-
-
-def test_never_resample_keeps_the_timer_decrement(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(timer, "_FAST_NEVER_RESAMPLE", True)
-    term = _timer_term(1.0e9)
-    assert timer.compute_if_never_resampled(term, 0.5) is True
-    assert term.calls == ["metrics", "command"]
-    assert torch.equal(term.time_left, torch.full((3,), 4.5))
-
-
-@pytest.mark.parametrize(("enabled", "low_seconds"), [(False, 1.0e9), (True, 10.0)])
-def test_a_live_timer_or_the_off_switch_leaves_the_stock_compute(
-    monkeypatch: pytest.MonkeyPatch, enabled: bool, low_seconds: float
-) -> None:
-    monkeypatch.setattr(timer, "_FAST_NEVER_RESAMPLE", enabled)
-    term = _timer_term(low_seconds)
-    assert timer.compute_if_never_resampled(term, 0.5) is False
-    assert term.calls == []
-    assert torch.equal(term.time_left, torch.full((3,), 5.0))
 
 
 def test_zero_from_spec_matches_spec_zero(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -275,80 +230,28 @@ class _FakeOuter:
         return self.base_env
 
 
-def test_hand_off_is_installed_only_for_the_imitation_env(
+def test_hand_off_is_installed_only_for_batched_final_obs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from isaaclab.envs import ManagerBasedRLEnv
+    class _ObjectArrayEnv:
+        cfg = SimpleNamespace()
 
-    from imitationlab.envs.isaaclab.envs import ImitationRLEnv
+    class _BatchedEnv:
+        cfg = SimpleNamespace(compute_final_obs=True)
 
     monkeypatch.setattr(torchrl_adapter, "_FAST_TERMINAL_SWAP", True)
-    other = _FakeOuter(ManagerBasedRLEnv.__new__(ManagerBasedRLEnv))
+    other = _FakeOuter(_ObjectArrayEnv())
     attach_terminal_obs_reader(other)
     assert type(other.transform) is VecGymEnvTransform
     assert other.readers[0].hand_off_batched is False
 
-    imitation = _FakeOuter(ImitationRLEnv.__new__(ImitationRLEnv))
-    attach_terminal_obs_reader(imitation)
-    assert type(imitation.transform) is IsaacLabVecGymEnvTransform
-    assert imitation.readers[0].hand_off_batched is True
+    batched = _FakeOuter(_BatchedEnv())
+    attach_terminal_obs_reader(batched)
+    assert type(batched.transform) is IsaacLabVecGymEnvTransform
+    assert batched.readers[0].hand_off_batched is True
 
     monkeypatch.setattr(torchrl_adapter, "_FAST_TERMINAL_SWAP", False)
-    off = _FakeOuter(ImitationRLEnv.__new__(ImitationRLEnv))
+    off = _FakeOuter(_BatchedEnv())
     attach_terminal_obs_reader(off)
     assert type(off.transform) is VecGymEnvTransform
     assert off.readers[0].hand_off_batched is False
-
-
-def _devices() -> list[str]:
-    return ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
-
-
-@pytest.mark.parametrize("device", _devices())
-def test_quat_reorder_equals_the_python_list_index(device: str) -> None:
-    quat = torch.randn(5, 3, 4, device=device)
-    nested = torch.randn(5, 3, 4, device=device)
-    reference = TensorDict(
-        {"root_quat": quat.clone(), "next": {"xquat": nested.clone()}},
-        batch_size=[5],
-        device=device,
-    )
-    converted = _convert_reference_quats_to_xyzw(reference)
-    for got, source in (
-        (converted.get("root_quat"), quat),
-        (converted.get(("next", "xquat")), nested),
-    ):
-        expected = source[..., _WXYZ_TO_XYZW]
-        assert torch.equal(got, expected)
-        assert got.stride() == expected.stride() and got.dtype == expected.dtype
-
-
-@pytest.mark.parametrize("device", _devices())
-@pytest.mark.parametrize(
-    "rows",
-    [torch.tensor([3, 0]), slice(None), slice(1, 3), [2, 4]],
-    ids=["tensor", "all", "slice", "list"],
-)
-def test_zero_rows_equals_the_scalar_index_write(device: str, rows) -> None:
-    rows = rows.to(device) if isinstance(rows, torch.Tensor) else rows
-    expected = torch.arange(1.0, 6.0, device=device)
-    got = expected.clone()
-    expected[rows] = 0.0
-    _zero_rows(got, rows)
-    assert torch.equal(got, expected)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-def test_reference_reset_writes_never_wait_for_the_device() -> None:
-    quat = torch.randn(5, 4, device="cuda")
-    reference = TensorDict({"root_quat": quat}, batch_size=[5], device="cuda")
-    _convert_reference_quats_to_xyzw(reference.clone())  # the one index upload
-    rows = torch.tensor([3, 0], device="cuda")
-    buffer = torch.ones(5, device="cuda")
-    torch.cuda.synchronize()
-    torch.cuda.set_sync_debug_mode("error")
-    try:
-        _convert_reference_quats_to_xyzw(reference)
-        _zero_rows(buffer, rows)
-    finally:
-        torch.cuda.set_sync_debug_mode("default")

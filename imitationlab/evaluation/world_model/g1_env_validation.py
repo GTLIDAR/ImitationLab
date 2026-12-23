@@ -69,6 +69,12 @@ def _nominal_pose_and_scale(device) -> tuple[Tensor, Tensor]:
     return torch.tensor(q0, device=device), torch.tensor(scale, device=device)
 
 
+def _env_buffer(env, name: str) -> Tensor:
+    """Read an env history/context buffer by its public name."""
+    value = getattr(env, name, None)
+    return getattr(env, f"_{name}") if value is None else value
+
+
 def _static_usd_torso_com(env) -> tuple[Tensor, float]:
     """Read nominal mass properties independently from the retained USD asset."""
     from pxr import Usd, UsdPhysics
@@ -95,7 +101,8 @@ def qualify_g1_environment(
     """Check live physics/context, action targets, resets and episode boundaries.
 
     Call after rollout-based reward validation, outside any active training
-    loop. This uses the actual Newton model, articulation setters and managers.
+    loop. This uses the actual Newton model, articulation setters, action writer and
+    termination terms.
     It resets episodes repeatedly and probes large raw actions without stepping
     physics. Sampler statistics and the caller's RNG streams are restored at
     exit; the final simulator state is a fresh valid reset, not the incoming
@@ -116,7 +123,6 @@ def qualify_g1_environment(
         "failures": [],
         "reset_rounds": reset_rounds,
         "prefetch_requested": env.cfg.data.resolved_reference_prefetch_mode(),
-        "prefetch_resolved": env.expert_data_plane.reference_prefetch_mode,
     }
     checks = report["checks"]
 
@@ -215,7 +221,7 @@ def qualify_g1_environment(
     )
     model = manager.backend.model
     view = env.robot._root_view
-    context_before = env._g1_context.clone()
+    context_before = _env_buffer(env, "g1_context").clone()
     friction = wp.to_torch(view.get_attribute("shape_material_mu", model)[:, 0])
     close(
         "backend_friction_matches_context",
@@ -272,14 +278,8 @@ def qualify_g1_environment(
     def install_reference(
         frame: Tensor, episode_step: int, *, altered_state: Tensor | None = None
     ):
-        rank = env.trajectory_manager.env_traj_rank.to(device)
-        tm = env.trajectory_manager
-        tm.set_env_cursor(
-            env_ids=ids.to(tm.state_device),
-            ranks=rank.to(tm.state_device),
-            steps=frame.to(tm.state_device),
-        )
-        env._refresh_current_expert_frame(advance=False)
+        rank = env.g1_cursor()[0].clone()
+        env.g1_set_cursor(rank, frame, torch.full_like(frame, episode_step))
         state = (
             env.g1_library.ref_state(rank, frame).clone()
             if altered_state is None
@@ -300,12 +300,8 @@ def qualify_g1_environment(
         env.scene.write_data_to_sim()
         env.sim.forward()
         env.scene.update(0.0)
-        env.episode_length_buf.fill_(episode_step)
-        env.termination_manager.compute()
-        return (
-            env.termination_manager.terminated.clone(),
-            env.termination_manager.time_outs.clone(),
-        )
+        terminated, truncated = env.g1_evaluate_terminations()
+        return terminated.clone(), truncated.clone()
 
     python_rng_state = random.getstate()
     numpy_rng_state = np.random.get_state()
@@ -381,31 +377,27 @@ def qualify_g1_environment(
                 )
                 close(
                     f"reset_{iteration}_stored_history_matches_live",
-                    env._g1_states,
-                    state[:, None].expand_as(env._g1_states),
+                    _env_buffer(env, "g1_states"),
+                    state[:, None].expand_as(_env_buffer(env, "g1_states")),
                 )
                 close(
                     f"reset_{iteration}_previous_action_zero",
-                    env._g1_actions,
-                    torch.zeros_like(env._g1_actions),
-                    0.0,
-                )
-                close(
-                    f"reset_{iteration}_action_manager_zero",
-                    env.action_manager.action,
-                    torch.zeros_like(env.action_manager.action),
+                    _env_buffer(env, "g1_actions"),
+                    torch.zeros_like(_env_buffer(env, "g1_actions")),
                     0.0,
                 )
                 close(
                     f"reset_{iteration}_noisy_history_repeats_first_frame",
-                    env._g1_proprio,
-                    env._g1_proprio[:, -1:].expand_as(env._g1_proprio),
+                    _env_buffer(env, "g1_proprio"),
+                    _env_buffer(env, "g1_proprio")[:, -1:].expand_as(
+                        _env_buffer(env, "g1_proprio")
+                    ),
                     0.0,
                 )
                 clean = env.g1_mdp.proprio(
                     state,
                     torch.zeros(env.num_envs, 29, device=device),
-                    env._g1_context,
+                    _env_buffer(env, "g1_context"),
                     rank,
                     frame,
                     noise=False,
@@ -419,7 +411,7 @@ def qualify_g1_environment(
                     f"reset_{iteration}_sensor_noise_range",
                     bool(
                         (
-                            (env._g1_proprio[:, -1] - clean).abs()
+                            (_env_buffer(env, "g1_proprio")[:, -1] - clean).abs()
                             <= sensor_width + 2e-5
                         ).all()
                     ),
@@ -427,10 +419,10 @@ def qualify_g1_environment(
                 close(
                     f"reset_{iteration}_policy_uses_persistent_history",
                     obs["policy"]["features"][:, :990],
-                    env._g1_proprio.flatten(1),
+                    _env_buffer(env, "g1_proprio").flatten(1),
                     0.0,
                 )
-                offset = env._g1_context[:, 1:30]
+                offset = _env_buffer(env, "g1_context")[:, 1:30]
                 check(
                     f"reset_{iteration}_joint_offset_range",
                     bool((offset.abs() <= 0.0100001).all()),
@@ -441,28 +433,28 @@ def qualify_g1_environment(
             check("joint_offsets_resampled", offsets_change)
             close(
                 "startup_friction_unchanged_across_resets",
-                env._g1_context[:, :1],
+                _env_buffer(env, "g1_context")[:, :1],
                 context_before[:, :1],
                 0.0,
             )
             close(
                 "startup_com_unchanged_across_resets",
-                env._g1_context[:, 30:33],
+                _env_buffer(env, "g1_context")[:, 30:33],
                 context_before[:, 30:33],
                 0.0,
             )
             report["reset_maxima"] = maxima
 
-            # Capture live targets after invoking the real action manager.
+            # Capture live targets after invoking the env's real action writer.
             action = (
                 torch.linspace(-21.0, 21.0, 29, device=device)
                 .expand(env.num_envs, -1)
                 .clone()
             )
-            env.action_manager.process_action(action)
-            env.action_manager.apply_action()
+            env.g1_apply_action(action)
             actual_target = _tensor(env.robot.data.joint_pos_target)[:, joint_ids]
-            expected_target = q0 + env._g1_context[:, 1:30] + alpha * action
+            offset = _env_buffer(env, "g1_context")[:, 1:30]
+            expected_target = q0 + offset + alpha * action
             close("live_action_target_mapping", actual_target, expected_target, 2e-6)
             report["action_probe_raw_range"] = [-21.0, 21.0]
 
@@ -474,8 +466,8 @@ def qualify_g1_environment(
                 outputs.append(
                     (
                         env.g1_state().clone(),
-                        env._g1_proprio.clone(),
-                        env._g1_context.clone(),
+                        _env_buffer(env, "g1_proprio").clone(),
+                        _env_buffer(env, "g1_context").clone(),
                         env.g1_cursor()[0].clone(),
                         env.g1_cursor()[1].clone(),
                     )

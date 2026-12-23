@@ -2,7 +2,7 @@
 """Re-anchor G1 reference NPZs to a local frame (frame-0 root XY at origin).
 
 The imitation env places each reference in the world as ``reference_root_pos +
-env_origin`` with identity rotation (see ``ImitationRLEnv._get_reference_alignment_transform``).
+env_origin`` with identity rotation.
 For that to be env_origin-independent, every clip must start at a canonical
 local origin. LAFAN1 references already satisfy this (root0 XY == 0); BONES-SEED
 CSV conversions inherit the raw mocap start offset, so we re-anchor here.

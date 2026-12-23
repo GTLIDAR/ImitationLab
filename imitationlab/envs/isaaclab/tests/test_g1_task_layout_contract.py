@@ -1,6 +1,6 @@
 """Default observation-layout contract of ``imitation-g1-v1``.
 
-The ordered term list of each observation group IS the checkpoint input
+The ordered terms and widths of each observation group ARE the checkpoint input
 contract: reordering, adding, or removing a term silently changes the actor's
 input layout and invalidates every checkpoint trained against it. Both command
 interfaces are recorded: the explicit reference, and a frozen command encoder
@@ -17,16 +17,20 @@ and say so in the commit message.
 
 from __future__ import annotations
 
-import dataclasses
 import importlib
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-import imitationlab.envs.isaaclab.tasks  # noqa: F401  (registers the gym tasks)
-import gymnasium as gym
+pytest.importorskip("isaaclab_experimental.mdp2")
+
+import gymnasium as gym  # noqa: E402
+
+import imitationlab.envs.isaaclab.tasks  # noqa: E402,F401  (registers the gym tasks)
+from imitationlab.envs.isaaclab.tasks.mdp2.g1 import G1TrackingEnv  # noqa: E402
 
 DEFAULT_LAYOUT_PATH = Path(__file__).with_name("g1_task_layout_default.json")
 
@@ -50,33 +54,38 @@ def _load_env_cfg(fields: dict, monkeypatch: pytest.MonkeyPatch):
     return cfg
 
 
-def _group_terms(group) -> list[str]:
-    terms = []
-    for field in dataclasses.fields(group):
-        value = getattr(group, field.name)
-        if value is not None and hasattr(value, "func"):
-            terms.append(field.name)
-    return terms
+def _task(cfg):
+    """The MDP2 task of a resolved config. Building it needs no simulator."""
+    env = G1TrackingEnv.__new__(G1TrackingEnv)
+    env.cfg = cfg
+    # Only the command width depends on the encoder; 256 stands for any latent.
+    encoder = SimpleNamespace(command_dim=256)
+    env.g1_skill = encoder if cfg.skill_encoder_path else None
+    return env._g1_make_task()
 
 
 def _layout(cfg) -> dict:
-    groups = {}
-    for field in dataclasses.fields(cfg.observations):
-        group = getattr(cfg.observations, field.name)
-        if group is None:
-            continue
-        groups[field.name] = _group_terms(group)
+    task = _task(cfg)
     return {
         "env_cfg_class": type(cfg).__name__,
-        "observations_class": type(cfg.observations).__name__,
-        "rewards_class": type(cfg.rewards).__name__,
-        "terminations_class": type(cfg.terminations).__name__,
-        "events_class": type(cfg.events).__name__,
-        "actions_class": type(cfg.actions).__name__,
-        "curriculum": type(cfg.curriculum).__name__ if cfg.curriculum else None,
+        "actions": {
+            name: list(action.term.shape)[1:] for name, action in task.actions.items()
+        },
+        "rewards": sorted(task.rewards),
+        "terminations": {
+            name: {"time_out": bool(term.time_out)}
+            for name, term in task.terminations.items()
+        },
+        "events": sorted(task.events),
         "anchor_body": _anchor_body(cfg),
-        "command": _command_surface(cfg),
-        "groups": groups,
+        "selection": _selection_surface(cfg),
+        "groups": {
+            name: [
+                [term_name, list(observation.term.shape)[1]]
+                for term_name, observation in group.terms.items()
+            ]
+            for name, group in task.observations.items()
+        },
     }
 
 
@@ -85,35 +94,16 @@ def _anchor_body(cfg) -> str:
     return cfg.command_interface.reference.anchor_body_name
 
 
-def _command_surface(cfg) -> dict:
-    """The task's declared command interface."""
-    interface = cfg.command_interface
-    selection = interface.reference.selection
-    encoder = interface.encoder
+def _selection_surface(cfg) -> dict:
+    """The declared reference-selection settings."""
+    selection = cfg.command_interface.reference.selection
     return {
-        "generation": "interface",
-        "actor_kind": interface.actor_kind(),
-        "actor_source": interface.actor.source,
-        "actor_components": list(interface.actor_components()),
-        "actor_latent_dim": getattr(interface.actor, "dim", None),
-        "actor_hold_steps": getattr(interface.actor, "hold_steps", None),
-        "actor_horizon": getattr(interface.actor, "horizon", None),
-        "critic_channels": list(interface.critic_channels),
-        "critic_components": list(interface.critic_components()),
-        "encoder_components": (
-            list(encoder.components) if encoder is not None else None
-        ),
-        "encoder_window": (
-            [int(encoder.past_steps), int(encoder.future_steps)]
-            if encoder is not None
-            else None
-        ),
-        "selection_schedule": selection.schedule,
-        "selection_start_mode": selection.start_mode,
-        "selection_start_frame": int(selection.start_frame),
-        "selection_random_step_min": int(selection.random_step_min),
-        "selection_random_step_max": int(selection.random_step_max),
-        "selection_full_trajectory": bool(selection.full_trajectory),
+        "schedule": selection.schedule,
+        "start_mode": selection.start_mode,
+        "start_frame": int(selection.start_frame),
+        "random_step_min": int(selection.random_step_min),
+        "random_step_max": int(selection.random_step_max),
+        "full_trajectory": bool(selection.full_trajectory),
     }
 
 

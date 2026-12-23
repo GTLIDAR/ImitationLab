@@ -23,7 +23,7 @@ check = { depends-on = ["lint", "format-check", "test-default"] }
 test-algorithms = "pytest -q imitationlab/algorithms/tests"
 test-data-tools = "pytest -q imitationlab/data_tools/tests"
 # Env tests that import only the task math; the rest need Isaac Lab (test-isaaclab).
-test-env-cpu = "pytest -q imitationlab/envs/isaaclab/tests/test_causal_planner_observation.py imitationlab/envs/isaaclab/tests/test_counter_rng.py imitationlab/envs/isaaclab/tests/test_g1_graph_step_equivalence.py imitationlab/envs/isaaclab/tests/test_g1_reset_sampler.py imitationlab/envs/isaaclab/tests/test_g1_reset_sampler_masked.py imitationlab/envs/isaaclab/tests/test_g1_step_equivalence.py imitationlab/envs/isaaclab/tests/test_g1_task.py imitationlab/envs/isaaclab/tests/test_motion_manifest.py imitationlab/envs/isaaclab/tests/test_planner_publish_schedule.py imitationlab/envs/isaaclab/tests/test_shared_store.py imitationlab/envs/isaaclab/tests/test_terminal_obs_reader.py imitationlab/envs/isaaclab/tests/test_training_runtime_bootstrap.py imitationlab/envs/isaaclab/tests/test_world_model_task_math.py"
+test-env-cpu = "pytest -q imitationlab/envs/isaaclab/tests/test_collect_fastpath.py imitationlab/envs/isaaclab/tests/test_counter_rng.py imitationlab/envs/isaaclab/tests/test_g1_reset_sampler.py imitationlab/envs/isaaclab/tests/test_g1_reset_sampler_masked.py imitationlab/envs/isaaclab/tests/test_g1_task.py imitationlab/envs/isaaclab/tests/test_graph_step_units.py imitationlab/envs/isaaclab/tests/test_motion_manifest.py imitationlab/envs/isaaclab/tests/test_terminal_obs_reader.py imitationlab/envs/isaaclab/tests/test_tracking_metrics_contract.py imitationlab/envs/isaaclab/tests/test_training_log_contract.py imitationlab/envs/isaaclab/tests/test_training_runtime_bootstrap.py imitationlab/envs/isaaclab/tests/test_world_model_task_math.py"
 test-runtime = "pytest -q imitationlab/runners/tests imitationlab/evaluation/tests"
 test-default = { depends-on = ["test-algorithms", "test-data-tools", "test-env-cpu", "test-runtime"] }
 
@@ -36,36 +36,41 @@ gh = "*"
 filelock = ">=3.25.2"
 make = "*"
 ninja = "*"
-packaging = "==26.0"
+packaging = ">=26.3,<27"
 pre-commit = "*"
 pytest = "*"
-pyyaml = "==6.0.3"
-ruff = "==0.12.12"
+pyyaml = "*"
+ruff = "==0.17.8"
 # Isaac Sim Kit extensions import pkg_resources.
 setuptools = "<82"
 toml = "*"
-typing-extensions = ">=4.15,<5"
+typing-extensions = ">=4.15"
 wheel = "*"
+
+[pypi-options.dependency-overrides]
+# Override conservative upstream upper bounds verified by the test suite.
+tensordict = ">=0.16.0"
+huggingface-hub = ">=2.8.0"
 
 [pypi-dependencies]
 # Keep the CUDA index on both the dependency and its Isaac Lab override.
-torch = { version = "==2.12.0", index = "https://download.pytorch.org/whl/cu130" }
-torchvision = { version = "==0.27.0", index = "https://download.pytorch.org/whl/cu130" }
+torch = { version = "==2.16.0", index = "https://download.pytorch.org/whl/cu132" }
+torchvision = { version = "==0.29.2", index = "https://download.pytorch.org/whl/cu132" }
 # Keep TorchRL and TensorDict on the versions verified with the simulator.
-tensordict = "==0.13.0"
-torchrl = "==0.13.3"
-wandb = "==0.25.0"
-huggingface-hub = "*"
+tensordict = "==0.16.0"
+torchrl = "==0.15.0"
+wandb = "==0.32.0"
+huggingface-hub = ">=2.8"
 # CPU learner tests use Gymnasium environments.
-gymnasium = ">=1.1"
+gymnasium = ">=1.4"
 # The cluster control plane (imitationlab.runners.pipeline.cluster) resolves
 # campaign YAMLs with OmegaConf; the Isaac Lab environment brings it through
 # hydra-core, the default environment needs it declared.
-omegaconf = ">=2.3"
+omegaconf = ">=2.4"
 # Rendering scripts use Matplotlib.
-matplotlib = ">=3.10"
+matplotlib = ">=3.11"
 imitationlab = { path = ".", editable = true }
-ty = ">=0.0.65, <0.0.66"
+ty = ">=1.5"
 
 [feature.base-platform]
 platforms = ["linux-64"]
@@ -103,10 +108,14 @@ urdf-usd-converter = "==0.3.4"
 mujoco-usd-converter = "==0.11.0"
 fsspec = ">=2026.6.0"
 urllib3 = ">=2.8.0"
-torch = { version = "==2.12.0", index = "https://download.pytorch.org/whl/cu130" }
-torchvision = { version = "==0.27.0", index = "https://download.pytorch.org/whl/cu130" }
-torchaudio = { version = "==2.11.0", index = "https://download.pytorch.org/whl/cu130" }
-packaging = ">=20,<27"
+torch = { version = "==2.16.0", index = "https://download.pytorch.org/whl/cu132" }
+torchvision = { version = "==0.29.2", index = "https://download.pytorch.org/whl/cu132" }
+torchaudio = { version = "==2.11.1", index = "https://download.pytorch.org/whl/cu132" }
+tensordict = ">=0.16.0"
+huggingface-hub = ">=2.8.0"
+transformers = ">=5.27.0"
+diffusers = ">=0.43.0"
+packaging = ">=26.3,<27"
 
 [feature.isaaclab.dependencies]
 # Isaac Sim loads libfbxsdk.so, which links against libxml2.so.2.
@@ -147,13 +156,16 @@ python = "3.12.*"
 pytest = "*"
 tar = "*"  # The cluster archive tests require GNU tar's --transform.
 
+[feature.steel-metal.pypi-options.dependency-overrides]
+tensordict = ">=0.16.0"
+
 [feature.steel-metal.pypi-dependencies]
 imitationlab = { path = ".", editable = true }
-torch = "==2.12.0"
-tensordict = "==0.13.0"
-torchrl = "==0.13.3"
+torch = "==2.16.0"
+tensordict = "==0.16.0"
+torchrl = "==0.15.0"
 # The reference-bank publisher uses the Hub 1.x upload_large_folder API.
-huggingface-hub = ">=1,<2"
+huggingface-hub = ">=2.8"
 # The compiled learner updates and Steel's `.mlx()` buffers.
 mlx = ">=0.29"
 # SteelC is built from the same revision (see docs/setup.md).
@@ -161,7 +173,7 @@ steel-metal = { git = "https://github.com/skild-ai/steel-metal.git", rev = "f005
 
 [feature.static.dependencies]
 python = "3.12.*"
-ruff = "==0.12.12"
+ruff = "==0.17.8"
 
 [feature.static.tasks]
 lint-owned = "ruff check ."

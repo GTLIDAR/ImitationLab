@@ -304,8 +304,7 @@ class EvalProbe:
         self.every, self.start = int(wm.eprobe_every), int(wm.eprobe_start)
         self.graph, self.async_steps = bool(wm.eprobe_graph), int(wm.eprobe_async)
         sampler = env.g1_reset_sampler
-        stepper = getattr(env, "_masked_stepper", None)
-        if stepper is not None and getattr(stepper, "graphs", None) is not None:
+        if getattr(env, "is_captured", False):
             raise RuntimeError(
                 "wm.eprobe_share: the env step was captured before the reset focus existed; "
                 "a captured reset would never read it."
@@ -390,22 +389,6 @@ class EvalProbe:
                 raise ValueError(
                     "sampled probes with host-mapped references need env.library_host_shared=true "
                     "to avoid a second full host bank in the worker."
-                )
-        if self.graph:
-            from imitationlab.envs.isaaclab.envs.collect_fastpath import (
-                ENV_VAR,
-                fastpath_enabled,
-            )
-            from imitationlab.envs.isaaclab.envs.graph_step.graph import (
-                CAPTURE_FAST_PATHS,
-            )
-
-            missing = [
-                name for name in CAPTURE_FAST_PATHS if not fastpath_enabled(name)
-            ]
-            if missing:
-                raise ValueError(
-                    f"wm.eprobe_graph runs the captured env step, which needs {ENV_VAR}=1 ({missing} off)."
                 )
         self.dir = tempfile.mkdtemp(prefix="eprobe_", dir=os.environ.get("TMPDIR"))
         spec_path = Path(self.dir) / "spec.json"

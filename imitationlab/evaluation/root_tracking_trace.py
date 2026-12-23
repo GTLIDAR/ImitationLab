@@ -7,13 +7,13 @@ beside their JSON (``--root-trace``).
 
 Definitions, identical to the evaluators' per-environment metrics:
 
-* robot root: the articulation root link pose in the world; reference root:
-  ``_get_reference_root_state_w_fast`` -- the pair that
+* robot root: the env's ``g1_state`` root pose; reference root: the reference
+  library's state at the env's cursor -- the pair that
   ``root_pos_xyz_error_m`` is computed from;
 * MPJPE-L / MPJPE-G: ``mpjpe_local_global`` over the given tracked links.
 
 Positions are stored relative to each environment's origin, quaternions in the
-simulator's order (xyzw in Isaac Lab 3).
+simulator's order (XYZW in Isaac Lab 3).
 
 Row convention: row 0 is the reset state before the first action and row
 ``t >= 1`` is the state returned by step ``t``. ``active[t, e]`` is True where
@@ -145,49 +145,53 @@ class RootTrackingTrace:
 
     def capture(
         self,
-        base_env: Any,
+        env: Any,
         *,
         active: torch.Tensor,
         tracked_body_names: list[str],
         record_joints: bool = False,
     ) -> None:
-        """Read the environment's current state and store it as one row."""
+        """Read the environment's current state and store it as one row.
+
+        Joint rows are in the canonical G1 joint order.
+        """
 
         from imitationlab.envs.isaaclab.contracts.tracking_metrics import (
             mpjpe_local_global,
         )
 
         from imitationlab.evaluation.closed_loop_metrics import (
-            _body_tracking_tensors,
+            body_tracking_tensors,
         )
+        from imitationlab.evaluation.env_access import unwrap_imitation_env
 
-        robot = base_env.robot.data
-        root_pose = _tensor(robot.root_link_pose_w)
-        ref_pos, ref_quat, _, _ = base_env._get_reference_root_state_w_fast()
-        bodies = _body_tracking_tensors(base_env, list(tracked_body_names))
+        base_env = unwrap_imitation_env(env)
+        state = base_env.g1_state()
+        rank, frame = base_env.g1_cursor()
+        reference = base_env.g1_library.ref_state(rank, frame)
+        bodies = body_tracking_tensors(base_env, list(tracked_body_names))
         if bodies is None:
             raise ValueError("Root trace needs at least one tracked body.")
         local, global_ = mpjpe_local_global(
-            bodies["actual_pos"],
-            _tensor(robot.root_pos_w),
-            bodies["ref_pos"],
-            ref_pos,
+            bodies["actual_pos"], state[:, :3], bodies["ref_pos"], reference[:, :3]
         )
-        joints = reference_joints = None
-        if record_joints:
-            joints = _tensor(robot.joint_pos)
-            defaults = _tensor(robot.default_joint_pos)
-            reference = base_env.current_expert_frame["joint_pos"]
-            reference_joints = torch.where(torch.isnan(reference), defaults, reference)
+        origins = _tensor(base_env.scene.env_origins)
+
+        def world_pose(rows: torch.Tensor) -> torch.Tensor:
+            # ``append`` takes world poses with XYZW quaternions.
+            return torch.cat(
+                (rows[:, :3] + origins, rows[:, 4:7], rows[:, 3:4]), dim=-1
+            )
+
         self.append(
-            robot_pose_w=root_pose,
-            reference_pose_w=torch.cat([ref_pos, ref_quat], dim=-1),
+            robot_pose_w=world_pose(state),
+            reference_pose_w=world_pose(reference),
             mpjpe_local_m=local,
             mpjpe_global_m=global_,
             active=active,
-            local_step=base_env._current_reference_local_step,
-            joint_pos=joints,
-            reference_joint_pos=reference_joints,
+            local_step=frame,
+            joint_pos=state[:, 13:42] if record_joints else None,
+            reference_joint_pos=reference[:, 13:42] if record_joints else None,
         )
 
     def arrays(self) -> dict[str, np.ndarray]:

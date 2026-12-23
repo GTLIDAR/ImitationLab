@@ -92,7 +92,7 @@ parser.add_argument(
     action="store_true",
     default=False,
     help=(
-        "Keep env termination terms enabled. By default comparison playback "
+        "Keep env terminations enabled. By default comparison playback "
         "disables them so the reference clip is not interrupted by RL resets."
     ),
 )
@@ -100,29 +100,16 @@ parser.add_argument(
     "--keep-rewards",
     action="store_true",
     default=False,
-    help="Keep env reward terms enabled. By default comparison playback disables them.",
+    help="Accepted for older commands; the env's reward never affects playback.",
 )
 parser.add_argument(
     "--keep-domain-randomization",
     action="store_true",
     default=False,
     help=(
-        "Keep interval pushes and domain randomization enabled. By default "
-        "comparison playback disables them (matching the trusted evaluator's "
-        "--deterministic-tracking pass) so the policy env's rollout is "
-        "deterministic and independent of the reference-replay lane; otherwise "
-        "the two envs share one RNG stream and the policy robot gets different "
-        "random pushes than a single-env eval, diverging the closed loop."
-    ),
-)
-parser.add_argument(
-    "--disable-push-event",
-    action="store_true",
-    default=False,
-    help=(
-        "Disable only the interval push event. Pair with "
-        "--keep-domain-randomization to retain startup/reset randomization "
-        "while removing pushes."
+        "Keep reset noise, observation noise and context randomization. By "
+        "default comparison playback disables them so the policy env's rollout "
+        "is deterministic and independent of the reference-replay lane."
     ),
 )
 parser.add_argument(
@@ -149,18 +136,6 @@ parser.add_argument(
     help="Motion name used by the policy env and language planner, e.g. dance1_subject1.",
 )
 parser.add_argument(
-    "--policy-dataset",
-    type=str,
-    default=None,
-    help="Optional dataset filter when resolving --policy-motion.",
-)
-parser.add_argument(
-    "--policy-trajectory",
-    type=str,
-    default=None,
-    help="Optional trajectory-name filter when resolving --policy-motion.",
-)
-parser.add_argument(
     "--policy-start-step",
     type=int,
     default=0,
@@ -170,7 +145,7 @@ parser.add_argument(
     "--list-trajectories",
     action="store_true",
     default=False,
-    help="Print rank, dataset, motion, and trajectory names, then exit.",
+    help="Print rank and motion names, then exit.",
 )
 parser.add_argument(
     "--reference-visualization",
@@ -178,8 +153,8 @@ parser.add_argument(
     default="body_markers",
     choices=["body_markers", "robot", "both"],
     help=(
-        "How to visualize the expert reference. body_markers draws the body "
-        "state tensors used by training; robot uses the qpos articulation replay."
+        "How to visualize the expert reference. body_markers draws the reference "
+        "library's tracked bodies; robot shows the articulation replay."
     ),
 )
 parser.add_argument(
@@ -223,18 +198,26 @@ from isaaclab.envs import (
 )
 from isaaclab.markers import VisualizationMarkers, VisualizationMarkersCfg
 from isaaclab.envs.utils.video_recorder import VideoRecorder
-from imitationlab.envs.isaaclab.envs import ImitationRLEnv
-from imitationlab.envs.isaaclab.tasks.manager_based.imitation.config.g1.common.constants import (
+from imitationlab.envs.isaaclab.contracts import mpjpe_local_global
+from imitationlab.envs.isaaclab.task_model.g1_kinematics import (
     G1_EE_BODY_NAMES,
+    G1_ISAACLAB_JOINT_NAMES,
+    G1_TRACKED_BODY_NAMES,
 )
 from imitationlab.envs.isaaclab.envs.torchrl_adapter import (
     IsaacLabWrapper,
     attach_terminal_obs_reader,
 )
-from imitationlab.envs.isaaclab.tasks.manager_based.imitation.command_interface import (
-    bind_command_interface,
+from imitationlab.evaluation.env_access import (
+    G1EvalEnvProtocol,
+    unwrap_imitation_env,
 )
-from imitationlab.runners.launch_compat import attach_video_recorder
+from imitationlab.runners.env_binding import bind_env_config
+from imitationlab.runners.launch_compat import (
+    attach_video_recorder,
+    hydra_task_config,
+)
+from imitationlab.runners.registry import resolve_agent_cfg_entry_point
 from imitationlab.algorithms import PPO
 from tensordict.nn import InteractionType
 from torchrl.envs import Compose, RewardClipping, RewardSum, StepCounter, TransformedEnv
@@ -242,13 +225,6 @@ from torchrl.envs.utils import set_exploration_type, step_mdp
 
 import isaaclab_tasks  # noqa: F401
 import imitationlab.envs.isaaclab.tasks  # noqa: F401
-
-# Reuse the trusted evaluator's exact domain-randomization disabling so the
-# comparison rollout is deterministic and independent of the reference-replay
-# lane (see --keep-domain-randomization).
-from imitationlab.runners.provenance.evaluation_metadata import (
-    disable_domain_randomization,
-)
 
 ALGORITHM_CLASS_MAP = {
     "PPO": PPO,
@@ -260,27 +236,6 @@ REFERENCE_MARKER_COLOR = (0.0, 0.75, 1.0)
 POLICY_MARKER_COLOR = (1.0, 0.1, 0.0)
 REFERENCE_BODY_MARKER_RADIUS = 0.06
 MARKER_HEIGHT_OFFSET = 1.35
-
-
-ImitationEnv = ImitationRLEnv
-
-
-def _unwrap_imitation_env(env) -> ImitationEnv:
-    current = env
-    visited: set[int] = set()
-    while current is not None and id(current) not in visited:
-        visited.add(id(current))
-        if isinstance(current, ImitationRLEnv):
-            return current
-        current_unwrapped = getattr(current, "unwrapped", None)
-        if isinstance(current_unwrapped, ImitationRLEnv):
-            return current_unwrapped
-        current = (
-            getattr(current, "base_env", None)
-            or getattr(current, "env", None)
-            or getattr(current, "_env", None)
-        )
-    raise TypeError("Could not unwrap an imitation RL environment.")
 
 
 def _create_role_markers() -> VisualizationMarkers:
@@ -305,14 +260,16 @@ def _create_role_markers() -> VisualizationMarkers:
 
 
 def _update_role_markers(
-    base_env: ImitationEnv,
+    base_env: G1EvalEnvProtocol,
     role_markers: VisualizationMarkers,
     *,
     reference_root_pos_w: torch.Tensor | None = None,
 ) -> None:
-    root_pos = base_env.robot.data.root_pos_w.torch[
-        [REFERENCE_ENV_ID, POLICY_ENV_ID]
-    ].clone()
+    root_pos = (
+        base_env.scene["robot"]
+        .data.root_pos_w.torch[[REFERENCE_ENV_ID, POLICY_ENV_ID]]
+        .clone()
+    )
     if reference_root_pos_w is not None:
         root_pos[0] = reference_root_pos_w.to(device=base_env.device).reshape(3)
     root_pos[:, 2] += MARKER_HEIGHT_OFFSET
@@ -337,49 +294,53 @@ def _create_reference_body_markers() -> VisualizationMarkers:
     return marker
 
 
-def _reference_body_pose_keys(reference) -> tuple[str, str | None]:
-    # Mirror the data plane's _initialize_mdp_fast_paths/_expert_body_pose_fields.
-    pos_key = "xpos" if "xpos" in reference else "body_pos_w"
-    quat_key = "xquat" if "xquat" in reference else "body_quat_w"
-    if reference.get(pos_key) is None:
-        raise KeyError(
-            "Expert frame is missing body position tensors: expected xpos or body_pos_w."
-        )
-    if reference.get(quat_key) is None:
-        quat_key = None
-    return pos_key, quat_key
-
-
 def _reference_body_positions_w(
-    base_env: ImitationEnv,
+    base_env: G1EvalEnvProtocol,
     *,
     source_env_id: int,
     target_env_id: int,
-) -> tuple[torch.Tensor, str]:
-    reference = base_env.current_expert_frame
-    pos_key, quat_key = _reference_body_pose_keys(reference)
-    ref_pos = reference[pos_key][source_env_id : source_env_id + 1]
-    ref_quat = (
-        reference[quat_key][source_env_id : source_env_id + 1]
-        if quat_key is not None
-        else None
+) -> torch.Tensor:
+    """World positions of the source env's reference bodies, at the target env."""
+    positions = base_env.g1_reference_body_state_w()[0][source_env_id]
+    return positions + base_env.scene.env_origins[target_env_id]
+
+
+def _apply_reference_replay(base_env: G1EvalEnvProtocol) -> None:
+    """Write the policy env's current reference state to the reference robot."""
+    rank, frame = base_env.g1_cursor()
+    state = base_env.g1_library.ref_state(rank, frame)[[POLICY_ENV_ID]]
+    env_ids = torch.tensor([REFERENCE_ENV_ID], device=base_env.device)
+    quat = state[:, 3:7]
+    pose = torch.cat(
+        (
+            state[:, :3] + base_env.scene.env_origins[env_ids],
+            quat[:, 1:],
+            quat[:, :1],
+        ),
+        -1,
     )
-    target_env_ids = torch.tensor(
-        [target_env_id], dtype=torch.long, device=base_env.device
+    robot = base_env.scene["robot"]
+    joint_ids, _ = robot.find_joints(list(G1_ISAACLAB_JOINT_NAMES), preserve_order=True)
+    robot.write_root_link_pose_to_sim_index(root_pose=pose, env_ids=env_ids)
+    robot.write_root_link_velocity_to_sim_index(
+        root_velocity=state[:, 7:13], env_ids=env_ids
     )
-    pos_w, _ = base_env._transform_reference_body_pose_to_init_alignment(
-        ref_pos, ref_quat, env_ids=target_env_ids
+    robot.write_joint_position_to_sim_index(
+        position=state[:, 13:42], joint_ids=joint_ids, env_ids=env_ids
     )
-    return pos_w.squeeze(0), pos_key
+    robot.write_joint_velocity_to_sim_index(
+        velocity=state[:, 42:71], joint_ids=joint_ids, env_ids=env_ids
+    )
+    base_env.sim.forward()
 
 
 def _update_reference_body_markers(
-    base_env: ImitationEnv,
+    base_env: G1EvalEnvProtocol,
     reference_body_markers: VisualizationMarkers,
     *,
     target_env_id: int = POLICY_ENV_ID,
-) -> tuple[torch.Tensor | None, str, int, int]:
-    positions_w, pos_key = _reference_body_positions_w(
+) -> tuple[torch.Tensor | None, int, int]:
+    positions_w = _reference_body_positions_w(
         base_env, source_env_id=POLICY_ENV_ID, target_env_id=target_env_id
     )
     finite_mask = torch.isfinite(positions_w).all(dim=-1)
@@ -387,21 +348,21 @@ def _update_reference_body_markers(
     num_rendered = int(finite_mask.sum().item())
     if num_rendered == 0:
         reference_body_markers.set_visibility(False)
-        return None, pos_key, 0, num_total
+        return None, 0, num_total
 
     visible_positions = positions_w[finite_mask].contiguous()
     reference_body_markers.set_visibility(True)
     reference_body_markers.visualize(translations=visible_positions)
     root_pos_w = positions_w[0] if bool(finite_mask[0].item()) else visible_positions[0]
-    return root_pos_w, pos_key, num_rendered, num_total
+    return root_pos_w, num_rendered, num_total
 
 
 def _set_comparison_camera(
-    base_env: ImitationEnv,
+    base_env: G1EvalEnvProtocol,
     *,
     reference_root_pos_w: torch.Tensor | None = None,
 ) -> None:
-    policy_root = base_env.robot.data.root_pos_w.torch[POLICY_ENV_ID].detach()
+    policy_root = base_env.scene["robot"].data.root_pos_w.torch[POLICY_ENV_ID].detach()
     if reference_root_pos_w is None:
         origins = base_env.scene.env_origins[[REFERENCE_ENV_ID, POLICY_ENV_ID]]
         lookat = origins.mean(dim=0).detach().clone()
@@ -420,99 +381,13 @@ def _set_comparison_camera(
     )
 
 
-def _disable_termination_terms(env_cfg) -> None:
-    """Disable termination terms so visual comparison runs until our explicit stop."""
-    terminations_cfg = getattr(env_cfg, "terminations", None)
-    if terminations_cfg is None:
-        return
-
-    disabled_terms: list[str] = []
-    for name in getattr(terminations_cfg, "__dataclass_fields__", {}):
-        if getattr(terminations_cfg, name, None) is None:
-            continue
-        setattr(terminations_cfg, name, None)
-        disabled_terms.append(name)
-
-    # Termination curricula mutate their target termination configurations on
-    # reset. They cannot remain active after the corresponding terms above
-    # have been removed for a full-horizon diagnostic playback.
-    curriculum_cfg = getattr(env_cfg, "curriculum", None)
-    disabled_curricula: list[str] = []
-    if curriculum_cfg is not None:
-        for name in getattr(curriculum_cfg, "__dataclass_fields__", {}):
-            if getattr(curriculum_cfg, name, None) is None:
-                continue
-            setattr(curriculum_cfg, name, None)
-            disabled_curricula.append(name)
-
-    if hasattr(env_cfg, "episode_length_s"):
-        env_cfg.episode_length_s = 1.0e9
-
-    if len(disabled_terms) > 0:
-        print(
-            "[INFO] Disabled comparison termination terms: "
-            + ", ".join(sorted(disabled_terms))
-        )
-    if len(disabled_curricula) > 0:
-        print(
-            "[INFO] Disabled comparison termination curricula: "
-            + ", ".join(sorted(disabled_curricula))
-        )
-
-
-def _disable_reward_terms(env_cfg) -> None:
-    """Disable reward terms; this script is visual/evaluation playback only."""
-    rewards_cfg = getattr(env_cfg, "rewards", None)
-    if rewards_cfg is None:
-        return
-
-    disabled_terms: list[str] = []
-    for name in getattr(rewards_cfg, "__dataclass_fields__", {}):
-        if getattr(rewards_cfg, name, None) is None:
-            continue
-        setattr(rewards_cfg, name, None)
-        disabled_terms.append(name)
-
-    if len(disabled_terms) > 0:
-        print(
-            "[INFO] Disabled comparison reward terms: "
-            + ", ".join(sorted(disabled_terms))
-        )
-
-
-def _disable_push_event(env_cfg) -> bool:
-    """Remove only the interval push while preserving other randomization."""
-    events_cfg = getattr(env_cfg, "events", None)
-    was_enabled = bool(
-        events_cfg is not None and getattr(events_cfg, "push_robot", None) is not None
-    )
-    if events_cfg is not None and hasattr(events_cfg, "push_robot"):
-        events_cfg.push_robot = None
-    return was_enabled
-
-
-def _ordered_trajectories(base_env: ImitationEnv) -> list[tuple[str, str, str]]:
-    ordered = getattr(base_env.trajectory_manager, "_ordered_traj_list", None)
-    if not ordered:
-        raise RuntimeError("The trajectory manager does not expose trajectories.")
-    return [(str(dataset), str(motion), str(traj)) for dataset, motion, traj in ordered]
-
-
-def _print_trajectories(base_env: ImitationEnv) -> None:
-    print("[INFO] Available trajectories:")
-    for rank, (dataset, motion, trajectory) in enumerate(
-        _ordered_trajectories(base_env)
-    ):
-        print(f"{rank:04d}\t{dataset}\t{motion}\t{trajectory}")
-
-
-def _resolve_policy_trajectory_rank(base_env: ImitationEnv) -> int | None:
+def _resolve_policy_trajectory_rank(base_env: G1EvalEnvProtocol) -> int | None:
+    names = base_env.expert_trajectory_motion_names()
     if args_cli.policy_trajectory_rank is not None:
         rank = int(args_cli.policy_trajectory_rank)
-        num_trajectories = len(_ordered_trajectories(base_env))
-        if not 0 <= rank < num_trajectories:
+        if not 0 <= rank < len(names):
             raise ValueError(
-                f"--policy-trajectory-rank must be in [0, {num_trajectories - 1}], "
+                f"--policy-trajectory-rank must be in [0, {len(names) - 1}], "
                 f"got {rank}."
             )
         return rank
@@ -520,40 +395,25 @@ def _resolve_policy_trajectory_rank(base_env: ImitationEnv) -> int | None:
     if args_cli.policy_motion is None:
         return None
 
-    matches: list[tuple[int, tuple[str, str, str]]] = []
-    for rank, info in enumerate(_ordered_trajectories(base_env)):
-        dataset, motion, trajectory = info
-        if motion != args_cli.policy_motion:
-            continue
-        if args_cli.policy_dataset is not None and dataset != args_cli.policy_dataset:
-            continue
-        if (
-            args_cli.policy_trajectory is not None
-            and trajectory != args_cli.policy_trajectory
-        ):
-            continue
-        matches.append((rank, info))
-
+    matches = [
+        rank for rank, name in enumerate(names) if name == args_cli.policy_motion
+    ]
     if not matches:
-        filters = {
-            "dataset": args_cli.policy_dataset,
-            "motion": args_cli.policy_motion,
-            "trajectory": args_cli.policy_trajectory,
-        }
-        raise ValueError(f"No trajectory matched {filters}. Use --list-trajectories.")
-    if len(matches) > 1:
-        options = ", ".join(
-            f"{rank}:{dataset}/{motion}/{trajectory}"
-            for rank, (dataset, motion, trajectory) in matches
-        )
         raise ValueError(
-            "Motion selection is ambiguous; add --policy-dataset, "
-            f"--policy-trajectory, or use --policy-trajectory-rank. Matches: {options}"
+            f"No trajectory is named {args_cli.policy_motion!r}. "
+            "Use --list-trajectories."
         )
-    return matches[0][0]
+    if len(matches) > 1:
+        raise ValueError(
+            f"Motion {args_cli.policy_motion!r} has ranks {matches}; use "
+            "--policy-trajectory-rank."
+        )
+    return matches[0]
 
 
-def _resolve_policy_trajectory_playlist(base_env: ImitationEnv) -> list[int | None]:
+def _resolve_policy_trajectory_playlist(
+    base_env: G1EvalEnvProtocol,
+) -> list[int | None]:
     value = args_cli.policy_trajectory_ranks
     if value is None:
         return [_resolve_policy_trajectory_rank(base_env)]
@@ -561,8 +421,6 @@ def _resolve_policy_trajectory_playlist(base_env: ImitationEnv) -> list[int | No
     singular_selectors = {
         "--policy-trajectory-rank": args_cli.policy_trajectory_rank,
         "--policy-motion": args_cli.policy_motion,
-        "--policy-dataset": args_cli.policy_dataset,
-        "--policy-trajectory": args_cli.policy_trajectory,
     }
     active = [
         name for name, selector in singular_selectors.items() if selector is not None
@@ -586,7 +444,7 @@ def _resolve_policy_trajectory_playlist(base_env: ImitationEnv) -> list[int | No
     if len(ranks) != len(set(ranks)):
         raise ValueError("--policy-trajectory-ranks contains duplicate ranks.")
 
-    num_trajectories = len(_ordered_trajectories(base_env))
+    num_trajectories = base_env.g1_library.num_trajectories
     invalid = [rank for rank in ranks if not 0 <= rank < num_trajectories]
     if invalid:
         raise ValueError(
@@ -603,69 +461,11 @@ def _video_stem(rank: int, motion: str) -> str:
     return f"rank-{rank:06d}-{safe_motion or 'motion'}"
 
 
-def _force_policy_trajectory_on_reset(
-    base_env: ImitationEnv,
-    *,
-    rank: int,
-    start_step: int,
-) -> None:
-    if start_step < 0:
-        raise ValueError("--policy-start-step must be >= 0.")
-    tm = base_env.trajectory_manager
-
-    def _custom_reset_fn(env_ids: torch.Tensor, _num_trajectories: int) -> torch.Tensor:
-        return torch.full(
-            (int(env_ids.numel()),),
-            int(rank),
-            dtype=torch.long,
-            device=env_ids.device,
-        )
-
-    tm.reset_schedule = "custom"
-    tm.custom_reset_fn = _custom_reset_fn
-    tm.reset_start_step = int(start_step)
-
-    # The live reference command term owns start-frame selection. Its
-    # adaptive training default samples trajectory rank and frame jointly, which
-    # bypasses the trajectory manager's custom rank callback. Rebuild that
-    # sampler as fixed for explicit playback selection.
-    reference_term = getattr(base_env, "reference_command", None)
-    selection = getattr(getattr(reference_term, "cfg", None), "selection", None)
-    if selection is not None:
-        selection.schedule = "custom"
-        selection.full_trajectory = False
-        selection.start_mode = "fixed"
-        selection.start_frame = int(start_step)
-        selection.random_step_min = int(start_step)
-        selection.random_step_max = int(start_step)
-        selection.adaptive_weight_fn = None
-        reference_term._adaptive_failure_reset_sampler = None
-        reference_term._build_reset_samplers()
-
-    # The G1 env can otherwise replace reset_start_step with its adaptive
-    # full-trajectory sampler during _reset_idx. For explicit eval trajectory
-    # selection, the CLI start step should be literal.
-    if hasattr(base_env, "_random_reset_full_trajectory"):
-        base_env._random_reset_full_trajectory = False
-    if hasattr(base_env, "_random_reset_step_min"):
-        base_env._random_reset_step_min = 0
-    if hasattr(base_env, "_random_reset_step_max"):
-        base_env._random_reset_step_max = 0
-
-    dataset, motion, trajectory = _ordered_trajectories(base_env)[rank]
-    print(
-        "[INFO] Policy/language trajectory fixed to "
-        f"rank={rank} dataset={dataset!r} motion={motion!r} "
-        f"trajectory={trajectory!r} start_step={start_step}."
-    )
-
-
 class _PolicyTrackingMetrics:
     """Record per-step tracking quality for the policy environment.
 
-    All quantities are read from the env's own live-order buffers, so they stay
-    comparable across backends and are unaffected by any observation-side
-    joint-order emulation.
+    All quantities compare the env's live state with its reference library in
+    the env-origin frame and the canonical joint order.
     """
 
     def __init__(self, base_env, env_id: int, fall_height: float):
@@ -673,16 +473,7 @@ class _PolicyTrackingMetrics:
         self._env_id = int(env_id)
         self._fall_height = float(fall_height)
         self._robot = base_env.scene["robot"]
-        ee_ids, ee_names = self._robot.find_bodies(
-            G1_EE_BODY_NAMES, preserve_order=True
-        )
-        if list(ee_names) != list(G1_EE_BODY_NAMES):
-            raise RuntimeError(
-                f"Could not resolve ordered G1 end effectors: got {ee_names}."
-            )
-        self._ee_ids = torch.tensor(
-            ee_ids, dtype=torch.long, device=torch.device(str(base_env.device))
-        )
+        self._ee_ids = [G1_TRACKED_BODY_NAMES.index(name) for name in G1_EE_BODY_NAMES]
         self.root_height: list[float] = []
         self.joint_pos_mae: list[float] = []
         self.ee_xyz_error: list[float] = []
@@ -694,21 +485,21 @@ class _PolicyTrackingMetrics:
         self.root_height.append(
             float(self._robot.data.root_pos_w.torch[env_id, 2].item())
         )
-        expert_joint_pos = self._env.current_expert_frame["joint_pos"][env_id]
-        live_joint_pos = self._robot.data.joint_pos.torch[env_id]
+        state = self._env.g1_state()
+        rank, frame = self._env.g1_cursor()
+        reference = self._env.g1_library.ref_state(rank, frame)
         self.joint_pos_mae.append(
-            float((live_joint_pos - expert_joint_pos).abs().mean().item())
+            float((state[env_id, 13:42] - reference[env_id, 13:42]).abs().mean().item())
         )
-        reference_ee = self._env._get_reference_body_pose_w_fast(G1_EE_BODY_NAMES)[0]
-        robot_ee = self._env._get_robot_body_pose_w_fast(self._ee_ids)[0]
-        delta = (robot_ee - reference_ee)[env_id]
+        live_bodies = self._env.g1_body_state_w()[0]
+        reference_bodies = self._env.g1_reference_body_state_w()[0]
+        delta = (live_bodies - reference_bodies)[env_id, self._ee_ids]
         self.ee_xyz_error.append(
             float(torch.linalg.vector_norm(delta, dim=-1).mean().item())
         )
-        mpjpe = self._env._compute_mpjpe_metrics()
-        if mpjpe is None:
-            raise RuntimeError("The environment did not expose MPJPE metric bodies.")
-        mpjpe_local_m, mpjpe_global_m = mpjpe
+        mpjpe_local_m, mpjpe_global_m = mpjpe_local_global(
+            live_bodies, state[:, :3], reference_bodies, reference[:, :3]
+        )
         self.mpjpe_local_m.append(float(mpjpe_local_m[env_id].item()))
         self.mpjpe_global_m.append(float(mpjpe_global_m[env_id].item()))
 
@@ -753,15 +544,18 @@ class _PolicyTrackingMetrics:
         }
 
 
+agent_entry_point = args_cli.agent_entry_point or resolve_agent_cfg_entry_point(
+    args_cli.task, args_cli.algorithm
+)
+
+
+@hydra_task_config(args_cli.task, agent_entry_point)
 def main(
     env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg,
     agent_cfg,
 ):
     """Play a trained policy next to the expert reference motion."""
-    if bind_command_interface(agent_cfg, env_cfg) is None:
-        sync_input_keys = getattr(agent_cfg, "sync_input_keys", None)
-        if callable(sync_input_keys):
-            sync_input_keys()
+    bind_env_config(agent_cfg, env_cfg)
 
     if args_cli.seed == -1:
         args_cli.seed = random.randint(0, 10000)
@@ -789,33 +583,32 @@ def main(
         logger_cfg.video = False
         print("[INFO] Disabled learner W&B logging for comparison eval.")
 
+    if args_cli.policy_start_step < 0:
+        raise ValueError("--policy-start-step must be >= 0.")
+    env_cfg.pinned_reset = True
+    env_cfg.pinned_ranks = None
+    env_cfg.pinned_start_frame = int(args_cli.policy_start_step)
     if args_cli.keep_terminations:
-        print("[INFO] Keeping comparison termination terms enabled.")
+        print("[INFO] Keeping comparison terminations enabled.")
     else:
-        _disable_termination_terms(env_cfg)
-    if args_cli.keep_rewards:
-        print("[INFO] Keeping comparison reward terms enabled.")
-    else:
-        _disable_reward_terms(env_cfg)
+        if not hasattr(env_cfg, "terminations_enabled"):
+            raise ValueError(
+                "This env config cannot switch terminations off; pass "
+                "--keep-terminations."
+            )
+        env_cfg.terminations_enabled = False
     if args_cli.keep_domain_randomization:
-        if args_cli.disable_push_event:
-            push_was_enabled = _disable_push_event(env_cfg)
-            print(
-                "[INFO] Keeping startup/reset domain randomization but disabling "
-                f"the interval push event (enabled before override={push_was_enabled})."
-            )
-        else:
-            print(
-                "[INFO] Keeping domain randomization / interval pushes enabled "
-                "(rollout will be stochastic and env-count dependent)."
-            )
-    else:
-        _dr_record = disable_domain_randomization(env_cfg)
         print(
-            "[INFO] Disabled domain randomization / interval pushes for a "
-            "deterministic comparison: "
-            f"events={_dr_record.get('events_disabled', [])}, "
-            f"reset_ranges_zeroed={list(_dr_record.get('reset_ranges_zeroed', {}))}."
+            "[INFO] Keeping domain randomization enabled (rollout will be "
+            "stochastic and env-count dependent)."
+        )
+    else:
+        env_cfg.reset_noise = False
+        env_cfg.observation_noise = False
+        env_cfg.randomize_context = False
+        print(
+            "[INFO] Disabled reset noise, observation noise and context "
+            "randomization for a deterministic comparison."
         )
 
     if args_cli.checkpoint is None:
@@ -859,19 +652,18 @@ def main(
     if isinstance(env.unwrapped, DirectMARLEnv):
         raise NotImplementedError("DirectMARLEnv is not supported for policy playback.")
 
-    raw_base_env = _unwrap_imitation_env(env)
+    raw_base_env = unwrap_imitation_env(env)
     if args_cli.list_trajectories:
-        _print_trajectories(raw_base_env)
+        print("[INFO] Available trajectories:")
+        for rank, name in enumerate(raw_base_env.expert_trajectory_motion_names()):
+            print(f"{rank:04d}\t{name}")
         env.close()
         return
 
     policy_ranks = _resolve_policy_trajectory_playlist(raw_base_env)
-    policy_rank = policy_ranks[0]
-    if policy_rank is not None:
-        _force_policy_trajectory_on_reset(
-            raw_base_env,
-            rank=policy_rank,
-            start_step=int(args_cli.policy_start_step),
+    if policy_ranks[0] is not None:
+        raw_base_env.set_pinned_selection(
+            [policy_ranks[0]], int(args_cli.policy_start_step)
         )
 
     step_limits: list[int] = []
@@ -886,11 +678,11 @@ def main(
         step_limits.append(max(1, int(round(float(args_cli.video_seconds) / step_dt))))
     rollout_step_limit = min(step_limits) if len(step_limits) > 0 else None
 
-    tm = raw_base_env.trajectory_manager
+    lengths = raw_base_env.g1_library.length
     selected_ranks = [rank for rank in policy_ranks if rank is not None]
     if selected_ranks:
         selected_reference_steps = [
-            int(tm._length[int(rank)].item()) for rank in selected_ranks
+            int(lengths[int(rank)].item()) for rank in selected_ranks
         ]
         selected_run_steps = [
             max(
@@ -901,7 +693,7 @@ def main(
         ]
         default_run_steps = max(selected_run_steps)
     else:
-        default_run_steps = max(1, int(tm._length.max().item()))
+        default_run_steps = max(1, int(lengths.max().item()))
     video_length = (
         rollout_step_limit if rollout_step_limit is not None else default_run_steps
     )
@@ -931,17 +723,12 @@ def main(
         ),
     )
 
-    base_env = _unwrap_imitation_env(env)
+    base_env = unwrap_imitation_env(env)
     use_reference_robot_replay = args_cli.reference_visualization in ("robot", "both")
     use_reference_body_markers = args_cli.reference_visualization in (
         "body_markers",
         "both",
     )
-    base_env.configure_reference_replay_targets(
-        source_env_ids=[POLICY_ENV_ID],
-        target_env_ids=[REFERENCE_ENV_ID],
-    )
-
     reference_body_markers = (
         _create_reference_body_markers() if use_reference_body_markers else None
     )
@@ -1010,10 +797,8 @@ def main(
     trajectory_results: list[dict] = []
     for playlist_index, requested_rank in enumerate(policy_ranks):
         if playlist_index > 0 and requested_rank is not None:
-            _force_policy_trajectory_on_reset(
-                base_env,
-                rank=requested_rank,
-                start_step=int(args_cli.policy_start_step),
+            base_env.set_pinned_selection(
+                [requested_rank], int(args_cli.policy_start_step)
             )
 
         tracking_metrics = (
@@ -1021,49 +806,43 @@ def main(
             if args_cli.metrics_json is not None
             else None
         )
-        # env.step() runs under inference mode and therefore refreshes the
-        # cached expert frame with inference tensors. Keep later playlist
-        # resets in the same mode so their row-wise in-place refresh is legal.
+        # env.step() runs under inference mode, so env buffers may be inference
+        # tensors. Keep later playlist resets in the same mode so their in-place
+        # writes are legal.
         with torch.inference_mode():
             td = env.reset()
-            base_env.apply_reference_replay_targets()
+            _apply_reference_replay(base_env)
 
         reference_marker_stats = None
         if reference_body_markers is not None:
-            _, reference_pos_key, rendered_bodies, total_bodies = (
-                _update_reference_body_markers(
-                    base_env,
-                    reference_body_markers,
-                    target_env_id=POLICY_ENV_ID,
-                )
+            _, rendered_bodies, total_bodies = _update_reference_body_markers(
+                base_env,
+                reference_body_markers,
+                target_env_id=POLICY_ENV_ID,
             )
-            reference_marker_stats = (
-                reference_pos_key,
-                rendered_bodies,
-                total_bodies,
-            )
-        replay_root_pos_w = base_env.robot.data.root_pos_w.torch[REFERENCE_ENV_ID]
+            reference_marker_stats = (rendered_bodies, total_bodies)
+        replay_root_pos_w = base_env.scene["robot"].data.root_pos_w.torch[
+            REFERENCE_ENV_ID
+        ]
         _set_comparison_camera(base_env, reference_root_pos_w=replay_root_pos_w)
         _update_role_markers(
             base_env, role_markers, reference_root_pos_w=replay_root_pos_w
         )
 
-        dataset, motion, trajectory = base_env.trajectory_manager.get_env_traj_info(
-            POLICY_ENV_ID
-        )
-        tm = base_env.trajectory_manager
-        loaded_rank = int(tm.env_traj_rank[POLICY_ENV_ID].item())
-        loaded_step = int(tm.env_step[POLICY_ENV_ID].item())
+        rank, frame = base_env.g1_cursor()
+        loaded_rank = int(rank[POLICY_ENV_ID].item())
+        loaded_step = int(frame[POLICY_ENV_ID].item())
+        motion = base_env.expert_trajectory_motion_names()[loaded_rank]
+        last_frame = int(base_env.g1_library.length[loaded_rank].item()) - 1
         print(
             f"[INFO] Starting comparison {playlist_index + 1}/{len(policy_ranks)}: "
-            f"rank={loaded_rank}, local_step={loaded_step}, dataset={dataset!r}, "
-            f"motion={motion!r}, trajectory={trajectory!r}."
+            f"rank={loaded_rank}, local_step={loaded_step}, motion={motion!r}."
         )
         if reference_marker_stats is not None:
-            reference_pos_key, rendered_bodies, total_bodies = reference_marker_stats
+            rendered_bodies, total_bodies = reference_marker_stats
             print(
                 "[INFO] Reference visualization source: "
-                f"env={POLICY_ENV_ID} current_expert_frame[{reference_pos_key!r}] -> "
+                f"env={POLICY_ENV_ID} reference library -> "
                 f"env={POLICY_ENV_ID} policy overlay, "
                 f"rendered_bodies={rendered_bodies}/{total_bodies}."
             )
@@ -1096,15 +875,19 @@ def main(
                     )
                 action[REFERENCE_ENV_ID].zero_()
                 td = env.step(td)
-                if tracking_metrics is not None:
+                # A done env already shows its next episode: stop before reading it.
+                policy_done = bool(td["next", "done"][POLICY_ENV_ID].any().item())
+                if not policy_done:
+                    _apply_reference_replay(base_env)
+                if tracking_metrics is not None and not policy_done:
                     tracking_metrics.record()
-                if reference_body_markers is not None:
+                if reference_body_markers is not None and not policy_done:
                     _update_reference_body_markers(
                         base_env,
                         reference_body_markers,
                         target_env_id=POLICY_ENV_ID,
                     )
-                replay_root_pos_w = base_env.robot.data.root_pos_w.torch[
+                replay_root_pos_w = base_env.scene["robot"].data.root_pos_w.torch[
                     REFERENCE_ENV_ID
                 ]
                 _set_comparison_camera(base_env, reference_root_pos_w=replay_root_pos_w)
@@ -1122,8 +905,12 @@ def main(
                 )
                 break
 
-            reference_done = base_env.current_reference_is_final_frame()[POLICY_ENV_ID]
-            if bool(reference_done.item()):
+            if policy_done:
+                print(
+                    f"[INFO] Stopping comparison because env 1 ended at step {timestep}."
+                )
+                break
+            if int(base_env.g1_cursor()[1][POLICY_ENV_ID].item()) >= last_frame:
                 print(
                     "[INFO] Stopping comparison because env 1 reference ended "
                     f"at step {timestep}."
@@ -1140,9 +927,7 @@ def main(
 
         result = {
             "trajectory_rank": loaded_rank,
-            "dataset": dataset,
             "motion": motion,
-            "trajectory": trajectory,
             "start_step": loaded_step,
         }
         if tracking_metrics is not None:

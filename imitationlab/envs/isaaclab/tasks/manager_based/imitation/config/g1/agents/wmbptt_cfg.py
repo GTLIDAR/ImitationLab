@@ -19,7 +19,6 @@ LATENT_TASK = "imitationlab.envs.isaaclab.task_model.g1_task:G1LatentTrackingTas
 class G1WMBPTTConfig(WMBPTTTrainerConfig):
     """SuperMimic recipe: k = 8, H = 32, 4096 imagined rollouts, gamma 0.99."""
 
-    _command_interface = None
     command_space: str = "world_model"
 
     def __post_init__(self):

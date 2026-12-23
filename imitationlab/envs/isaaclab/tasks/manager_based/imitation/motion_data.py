@@ -506,43 +506,6 @@ class ResolvedMotionData:
         return self.selected_takes
 
 
-def apply_motion_data(
-    env_cfg: Any,
-    *,
-    manifest: str | Path | None = None,
-    cache_dir: str | Path | None = None,
-    clips: list[str] | None = None,
-    takes: list[str] | None = None,
-    cache_refresh: bool | None = None,
-    wrap_steps: bool | None = None,
-) -> None:
-    """Point an environment config's ``data`` (:class:`MotionDataCfg`) at motion data.
-
-    Only the arguments given are applied; ``None`` leaves the config's own
-    choice alone.
-    """
-    data_cfg = getattr(env_cfg, "data", None)
-    if isinstance(data_cfg, MotionDataCfg):
-        if manifest is not None:
-            data_cfg.manifest = str(manifest)
-        if cache_dir is not None:
-            data_cfg.cache_dir = str(cache_dir)
-        if clips is not None:
-            data_cfg.clips = list(clips)
-        if takes is not None:
-            data_cfg.takes = list(takes)
-        if cache_refresh is not None:
-            data_cfg.cache_refresh = bool(cache_refresh)
-        if wrap_steps is not None:
-            data_cfg.wrap_steps = bool(wrap_steps)
-        return
-
-    raise TypeError(
-        f"{type(env_cfg).__name__} configures no motion data: it has no `data` "
-        "field of type MotionDataCfg."
-    )
-
-
 def _manifest_clip_rate(entries: list[dict[str, Any]], manifest_path: Path) -> float:
     """The one rate a manifest's clips are sampled at.
 
@@ -601,5 +564,4 @@ def _check_clip_rate(clip_rate: float, control_rate: float, *, source: str) -> N
 __all__ = [
     "MotionDataCfg",
     "ResolvedMotionData",
-    "apply_motion_data",
 ]

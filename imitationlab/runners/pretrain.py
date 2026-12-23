@@ -35,7 +35,10 @@ parser.add_argument(
     "--task",
     type=str,
     default="imitation-g1-v1",
-    help="Isaac Lab task used only for expert trajectory sampling.",
+    help=(
+        "Task whose config defines the expert data. imitation-g1-v1 reads a clip "
+        "manifest or reference arrays directly, without starting a simulator."
+    ),
 )
 parser.add_argument("--num-envs", type=int, default=None, help="Number of envs.")
 parser.add_argument("--seed", type=int, default=None, help="Random seed.")
@@ -765,19 +768,14 @@ args_cli, hydra_args = parser.parse_known_args()
 
 sys.argv = [sys.argv[0]] + hydra_args
 
-import gymnasium as gym
 import imitationlab.envs.isaaclab.tasks  # noqa: F401
 import isaaclab_tasks  # noqa: F401
 import torch
-from isaaclab.app import launch_simulation
-from isaaclab.envs import (
-    DirectMARLEnv,
-    DirectMARLEnvCfg,
-    DirectRLEnvCfg,
-    ManagerBasedRLEnvCfg,
-)
 from isaaclab.utils.io import dump_yaml
-from imitationlab.envs.isaaclab.envs.torchrl_adapter import IsaacLabWrapper
+from imitationlab.envs.isaaclab.tasks.mdp2.g1.macro_sampler import (
+    StandaloneG1MacroSampler,
+    supports_standalone_sampling,
+)
 from imitationlab.runners.launch_compat import hydra_task_config
 from imitationlab.runners.launch_compat import needs_kit as config_needs_kit
 from imitationlab.encoders.diffsr.pretrain import (
@@ -832,7 +830,7 @@ def _wandb_log(run: Any, row: dict[str, Any]) -> None:
 
 
 def _build_trainer_config(
-    env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg | None = None,
+    env_cfg: Any | None = None,
 ) -> HighLevelSkillDiffSRConfig:
     grad_clip_norm = None if args_cli.grad_clip_norm <= 0 else args_cli.grad_clip_norm
     # The environment owns the macro-window cadence; this only records it, so
@@ -990,9 +988,18 @@ def _run_dir() -> Path:
     return Path("outputs", "encoders", args_cli.latent_mode, timestamp).resolve()
 
 
-def _run_training(
-    env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg,
-) -> None:
+def _require_standalone_sampling(env_cfg: object) -> None:
+    """Refuse a config whose expert data cannot be read without an environment."""
+    if args_cli.task != "imitation-g1-v1" or not supports_standalone_sampling(env_cfg):
+        raise ValueError(
+            "Skill pretraining reads imitation-g1-v1 data from a clip manifest "
+            "(env.data.manifest) or prebuilt arrays (env.data.reference_arrays_dir). "
+            "Zarr caches, persisted replays and custom trajectory selectors are "
+            "not supported."
+        )
+
+
+def _run_training(env_cfg: Any) -> None:
     if args_cli.seed == -1:
         args_cli.seed = random.randint(0, 10000)
     if args_cli.num_envs is not None:
@@ -1014,6 +1021,10 @@ def _run_training(
     log_dir.mkdir(parents=True, exist_ok=True)
 
     trainer_config = _build_trainer_config(env_cfg)
+    dump_yaml(str(log_dir / "env.yaml"), env_cfg)
+    # The validation and derived fields the environment constructor applies.
+    env_cfg.resolve()
+    sampler = StandaloneG1MacroSampler(env_cfg)
     config_payload = {
         "task": args_cli.task,
         "num_envs": int(env_cfg.scene.num_envs),
@@ -1034,23 +1045,25 @@ def _run_training(
         "hardware_selection": json.loads(
             os.environ.get("IMITATIONLAB_PRETRAIN_HARDWARE", "null")
         ),
+        "expert_sampler": "standalone",
+        "expert_data": {
+            "source_kind": sampler.bank.source_kind,
+            "source_path": sampler.bank.source_path,
+            "persist_id": sampler.bank.persist_id,
+            "num_motions": len(sampler.bank.motion_names),
+            "num_rows": sampler.bank.num_rows,
+        },
     }
     (log_dir / "config.yaml").write_text(
         yaml.safe_dump(config_payload, sort_keys=True),
         encoding="utf-8",
     )
-    dump_yaml(str(log_dir / "env.yaml"), env_cfg)
     print(f"[INFO] Logging high-level DiffSR run to: {log_dir}")
 
     wandb_run = _init_wandb(log_dir, config_payload)
 
     env_cfg.log_dir = str(log_dir)
-    env = gym.make(args_cli.task, cfg=env_cfg)
-    if isinstance(env.unwrapped, DirectMARLEnv):
-        raise NotImplementedError("DirectMARLEnv is not supported by this script.")
-
-    wrapped_env = IsaacLabWrapper(env)
-    trainer = HighLevelSkillDiffSRTrainer(config=trainer_config, env=wrapped_env)
+    trainer = HighLevelSkillDiffSRTrainer(config=trainer_config, env=sampler)
     try:
         if args_cli.checkpoint is not None:
             trainer.load_checkpoint(args_cli.checkpoint)
@@ -1175,14 +1188,11 @@ def _run_training(
     finally:
         if wandb_run is not None:
             wandb_run.finish()
-        wrapped_env.close()
+        sampler.close()
 
 
 @hydra_task_config(args_cli.task, None)
-def main(
-    env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg,
-    _agent_cfg: object,
-) -> None:
+def main(env_cfg: Any, _agent_cfg: object) -> None:
     needs_kit = config_needs_kit(env_cfg, args_cli)
     if args_cli.assert_kitless:
         if needs_kit or not config_contains_type_name(env_cfg, "NewtonCfg"):
@@ -1191,18 +1201,8 @@ def main(
             )
         assert_kit_not_loaded()
         print("[INFO] Strict kit-less Newton pretraining runtime validated.")
-    if os.environ.get("ISAACLAB_SPLIT_RUNTIME") == "1" and needs_kit:
-        raise RuntimeError(
-            "The split runtime cannot start Kit from the offline skill-pretraining entrypoint. "
-            "Use Newton with --assert-kitless on compute-only GPUs."
-        )
-    # Resolve the encoder view from the task before sampling reference windows.
-    interface = getattr(env_cfg, "command_interface", None)
-    if interface is not None:
-        interface.resolve()
-
-    with launch_simulation(env_cfg, args_cli):
-        _run_training(env_cfg)
+    _require_standalone_sampling(env_cfg)
+    _run_training(env_cfg)
 
 
 if __name__ == "__main__":

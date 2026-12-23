@@ -125,14 +125,9 @@ def main(
     # Same binding as training: the environment's command interface decides the
     # agent's input keys, so a checkpoint is replayed against the contract it
     # was trained on.
-    from imitationlab.envs.isaaclab.tasks.manager_based.imitation.command_interface import (
-        bind_command_interface,
-    )
+    from imitationlab.runners.env_binding import bind_env_config
 
-    if bind_command_interface(agent_cfg, env_cfg) is None:
-        sync_input_keys = getattr(agent_cfg, "sync_input_keys", None)
-        if callable(sync_input_keys):
-            sync_input_keys()
+    bind_env_config(agent_cfg, env_cfg)
 
     # randomly sample a seed if seed = -1
     if args_cli.seed == -1:
