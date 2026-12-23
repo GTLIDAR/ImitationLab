@@ -5,6 +5,17 @@ Notable changes to ImitationLab are recorded in this file. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- [Opt-in G1 tracking on MDP2](docs/g1-mdp2.md) with explicit motion
+  commands, CUDA graph capture and terminal observations.
+
+### Changed
+
+- The Isaac Lab environment now uses [Isaac Lab 3.1.0](https://github.com/isaac-sim/IsaacLab/releases/tag/v3.1.0),
+  Isaac Sim 6.3, Newton 1.9, MuJoCo Warp 4.1 and Warp 1.20.1.
+  Isaac Sim supplies the OpenCV module.
+
 ## [0.2.0] - 2026-12-04
 
 ### Added

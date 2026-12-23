@@ -6,7 +6,8 @@ running the code for the first time, on a workstation or a cluster node. The
 environment.
 
 Run all commands from the repository root. Pixi installs ImitationLab in
-editable mode and installs Isaac Lab from a pinned Git revision. The
+editable mode. The simulation environment includes [Isaac Lab 3.1.0](provenance.md),
+Isaac Sim 6.3, Newton 1.9, MuJoCo Warp 4.1 and Warp 1.20.1. The
 `imitationlab` command provides the data, pretrain, train, evaluate, and
 export workflows.
 

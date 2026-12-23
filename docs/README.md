@@ -18,6 +18,7 @@ order; the [project README](../README.md) has the short version.
 | Guide | Contents |
 | --- | --- |
 | [Architecture](architecture.md) | Package boundaries and module ownership |
+| [G1 tracking with MDP2](g1-mdp2.md) | Run a single reference with the experimental Isaac Lab step API |
 | [Policy learners](../imitationlab/algorithms/README.md) | Layout of the learner package |
 | [Motion data tools](../imitationlab/data_tools/README.md) | Python API for loaders, replay storage, and reset sampling |
 | [Contributing](../CONTRIBUTING.md) | Workflow, checks, and what to record when reporting results |
