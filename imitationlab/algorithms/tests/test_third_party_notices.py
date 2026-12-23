@@ -1,7 +1,7 @@
 """``THIRD_PARTY_NOTICES.md``: every file it lists carries the MIT notice, as it says.
 
-Regression: ``common/world_model/config.py`` (``validate_eprobe``) and
-``common/world_model/networks.py`` (``EncDecActor``) were listed as ports while
+Regression: ``common/model_based/config.py`` (``validate_eprobe``) and
+``common/model_based/networks.py`` (``EncDecActor``) were listed as ports while
 carrying no notice.
 """
 
@@ -43,8 +43,8 @@ def _leading_comment(path: Path) -> str:
 def test_the_notice_says_each_ported_file_carries_it():
     assert "Each ported file carries the notice." in _words(NOTICES.read_text())
     files = _listed_files()
-    assert "common/world_model/config.py" in files
-    assert "common/world_model/networks.py" in files
+    assert "common/model_based/config.py" in files
+    assert "common/model_based/networks.py" in files
 
 
 def test_each_listed_file_opens_with_the_notice():

@@ -1,4 +1,4 @@
-"""Bilinear diffusion model shared by the skill encoder and world model."""
+"""Bilinear diffusion model shared by the skill encoder and dynamics model."""
 
 from __future__ import annotations
 

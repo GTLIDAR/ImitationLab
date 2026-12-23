@@ -29,7 +29,7 @@ TASK_IDS = sorted(
 
 TASK = "imitation-g1-v1"
 TASK_OPTIONS = {
-    "wm_only_observations": "true",
+    "state_only_observations": "true",
     "reset_fail_share": "0.3",
     "reward_kernel_scale": "0.7",
     "reward_heading_velocity": "true",
@@ -109,7 +109,7 @@ def test_train_py_refuses_a_mistyped_env_override_before_the_simulator() -> None
             "--task",
             TASK,
             "--algo",
-            "WMBPTT",
+            "MBRL",
             "--headless",
             "--assert-kitless",
             "physics=newton_mjwarp",

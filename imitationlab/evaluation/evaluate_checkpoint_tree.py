@@ -36,7 +36,7 @@ unless given), and kills the group's session when the parent itself is stopped
     python -m imitationlab.evaluation.evaluate_checkpoint_tree --tree <run> \
         --output-root '<run>/replica{seed_suffix}' --arm <arm> --seed 0 \
         --row replica --board lafan1_all40_v1 --group 12 --repeats 4 -- \
-        --task imitation-g1-v1 --algo WMBPTT ...
+        --task imitation-g1-v1 --algo MBRL ...
 """
 
 from __future__ import annotations

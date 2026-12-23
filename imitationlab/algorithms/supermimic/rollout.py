@@ -6,8 +6,8 @@ import torch
 from torch import Tensor
 
 from imitationlab.algorithms.common.returns import lambda_returns
-from imitationlab.algorithms.common.world_model.metrics import DEVICE_COUNTS
-from imitationlab.algorithms.common.world_model.task import (
+from imitationlab.algorithms.common.model_based.metrics import DEVICE_COUNTS
+from imitationlab.algorithms.common.model_based.task import (
     history_proprio,
     task_proprio,
 )
@@ -72,13 +72,13 @@ class ImaginedRollouts:
         actor's output and the model (score-function estimator). Returns the
         executed action and the actor's mean separately.
         """
-        t, wm = self.task, self.config.wm
+        t, mbrl = self.task, self.config.mbrl
         obs = t.policy_obs_from_parts(prop, state, rank, frame)
-        mu = self._act(self.actor, obs, wm.bf16)
+        mu = self._act(self.actor, obs, mbrl.bf16)
         action = mu + eps
         if detach_action:
             action = action.detach()
-        inc = self.dynamics(t.wm_input(state, action, ctx), bf16=wm.bf16)
+        inc = self.dynamics(t.dynamics_input(state, action, ctx), bf16=mbrl.bf16)
         nxt = self._next_state(state, inc)
         r, d = t.reward_and_termination(nxt, action, prev_action, ctx, rank, frame)
         new_prop = task_proprio(
@@ -91,7 +91,7 @@ class ImaginedRollouts:
         fn = getattr(self, "_compiled_step", None)
         if fn is None:
             fn = self._imagine_step
-            if self.config.wm.compile:
+            if self.config.mbrl.compile:
                 fn = torch.compile(self._imagine_step, dynamic=False)
             self._compiled_step = fn
         return fn
@@ -158,7 +158,7 @@ class ImaginedRollouts:
     def _device_starts(
         self, batch: int, horizon: int, generator: torch.Generator | None
     ) -> tuple[Tensor, Tensor]:
-        """``wm.no_sync``: uniform valid starts with no host read. Of 2 * ``batch``
+        """``mbrl.no_sync``: uniform valid starts with no host read. Of 2 * ``batch``
         uniform candidates, the first ``batch`` valid ones stay, which a stable sort
         finds. Their distribution is that of ``_filter_imagination_starts``, but the
         random stream differs. An invalid candidate survives only when fewer than
@@ -170,7 +170,7 @@ class ImaginedRollouts:
             tau = torch.randint(
                 lo, hi + 1, (2 * batch,), device=self.device, generator=generator
             )
-        else:  # ``wm.update_graphs``: bounds from the device head, the same draw
+        else:  # ``mbrl.update_graphs``: bounds from the device head, the same draw
             tau = rp.uniform_rows(2 * batch, self.task.history - 1, 0, generator)
         env = torch.randint(
             0, self._num_envs, (2 * batch,), device=self.device, generator=generator
@@ -188,11 +188,11 @@ class ImaginedRollouts:
     def _imagination_start(
         self, batch, H, starts=None, generator=None, start_perturb=0.0
     ):
-        t, wm = self.task, self.config.wm
+        t, mbrl = self.task, self.config.mbrl
         assert self.replay is not None
         h = t.history
         checked = getattr(t, "valid_imagination_start", None) is not None
-        if starts is None and checked and wm.no_sync:
+        if starts is None and checked and mbrl.no_sync:
             tau, env = self._device_starts(batch, H, generator)
         else:
             if starts is None:
@@ -202,7 +202,7 @@ class ImaginedRollouts:
                     tau = torch.randint(
                         lo, hi + 1, (batch,), device=self.device, generator=generator
                     )
-                else:  # ``wm.update_graphs``: bounds from the device head, the same draw
+                else:  # ``mbrl.update_graphs``: bounds from the device head, the same draw
                     tau = self.replay.uniform_rows(batch, h - 1, 0, generator)
                 env = torch.randint(
                     0, self._num_envs, (batch,), device=self.device, generator=generator
@@ -252,24 +252,24 @@ class ImaginedRollouts:
         ``starts`` (replay rows ``tau`` and env indices) override the config
         and the uniform start sampling (gradient probes); ``generator`` draws
         the action noise. ``start_perturb`` > 0 kicks the start states
-        (``wm.imag_start_perturb``, which the actor update passes).
+        (``mbrl.imag_start_perturb``, which the actor update passes).
         """
-        wm = self.config.wm
+        mbrl = self.config.mbrl
         t = self.task
         assert self.replay is not None
-        H = int(horizon or wm.horizon)
-        est = estimator or (wm.actor_estimator if grad else "pathwise")
+        H = int(horizon or mbrl.horizon)
+        est = estimator or (mbrl.actor_estimator if grad else "pathwise")
         if est not in ("pathwise", "reparam", "score_function"):
             msg = f"unknown estimator {est!r}"
             raise ValueError(msg)
         sf = est == "score_function"
-        sigma = float(wm.sf_action_std if std is None else std)
+        sigma = float(mbrl.sf_action_std if std is None else std)
         state, prop, prev_action, ctx, rank, frame = self._imagination_start(
             batch, H, starts, generator, start_perturb
         )
         batch = state.shape[0]
         frame0 = frame
-        if wm.reference_window:
+        if mbrl.reference_window:
             # After ``prop``, which read the history's frames by bank rank. From here
             # ``rank`` is the rollout's window slot; the window spans the start frame,
             # H steps and the goal's look-ahead. ``_update_actor_critic`` closes it.
@@ -294,7 +294,7 @@ class ImaginedRollouts:
         states, rewards, dones, cont = [state], [], [], []
         actions, mus, alives = [], [], []
         step_fn = self._step_fn()
-        actor_h = wm.actor_horizon if 0 < wm.actor_horizon < H else H
+        actor_h = mbrl.actor_horizon if 0 < mbrl.actor_horizon < H else H
         actor_objective = None
         for step in range(H):
             if est == "pathwise":
@@ -311,15 +311,15 @@ class ImaginedRollouts:
             actions.append(action)
             mus.append(mu)
             end = t.clip_end(rank, frame).float()
-            if not wm.imagine_termination:
+            if not mbrl.imagine_termination:
                 # Ablation: the imagined episode survives every tracking
                 # failure; only the clip end stops it. The soft termination
                 # is still logged (``dones``) but carries no gradient and
                 # no return cut, for the actor and the critic alike.
                 d = d.detach() * 0
-            elif not wm.termination_gradient:
+            elif not mbrl.termination_gradient:
                 d = d.detach()  # ablation: the cut stays, the gradient does not
-            ret = ret + (wm.gamma**step) * alive * r
+            ret = ret + (mbrl.gamma**step) * alive * r
             alive = alive * (1 - d) * (1 - end)
             states.append(nxt)
             rewards.append(r)
@@ -341,22 +341,23 @@ class ImaginedRollouts:
                 # Re-wrapping keeps the compiled step's requires_grad pattern
                 # unchanged (no recompile).
                 if not sf and step + 1 == actor_h:
-                    if wm.critic_bootstrap:
+                    if mbrl.critic_bootstrap:
                         v_a = self.critic(
-                            self._critic_obs_fn()(state, ctx, rank, frame), bf16=wm.bf16
+                            self._critic_obs_fn()(state, ctx, rank, frame),
+                            bf16=mbrl.bf16,
                         )
-                        actor_objective = ret + (wm.gamma**actor_h) * alive * v_a
+                        actor_objective = ret + (mbrl.gamma**actor_h) * alive * v_a
                     else:
                         actor_objective = ret
                 state, prop, prev_action = (
                     x.detach().contiguous().requires_grad_(True)
                     for x in (state, prop, prev_action)
                 )
-        if wm.critic_bootstrap:
+        if mbrl.critic_bootstrap:
             v_last = self.critic(
-                self._critic_obs_fn()(state, ctx, rank, frame), bf16=wm.bf16
+                self._critic_obs_fn()(state, ctx, rank, frame), bf16=mbrl.bf16
             )
-            objective = ret + (wm.gamma**H) * alive * v_last
+            objective = ret + (mbrl.gamma**H) * alive * v_last
         else:
             objective = ret
         if actor_objective is not None:
@@ -380,7 +381,7 @@ class ImaginedRollouts:
             with torch.no_grad():
                 values = (
                     self._critic_values(out)
-                    if wm.critic_bootstrap
+                    if mbrl.critic_bootstrap
                     else torch.zeros(batch, H + 1, device=self.device)
                 )
                 notdone = (1 - out["dones"].detach()) * out["cont"]
@@ -392,9 +393,9 @@ class ImaginedRollouts:
                 notdone,
                 out["alives"],
                 sigma,
-                wm.gamma,
-                wm.gae_lambda,
-                normalize=wm.sf_normalize_advantage,
+                mbrl.gamma,
+                mbrl.gae_lambda,
+                normalize=mbrl.sf_normalize_advantage,
                 actor_steps=actor_h if actor_h < H else None,
             )
             out["objective"] = surrogate

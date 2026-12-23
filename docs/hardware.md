@@ -45,7 +45,7 @@ The same profiles apply to all four policy learners (PPO, SuperMimic, SVG, and
 DiffSR) with explicit, FSQ, or spectral commands. The policy-training
 candidates are:
 
-| Profile | Environments | World-model / imagination batch | Estimated runtime VRAM before library and headroom |
+| Profile | Environments | Dynamics / imagination batch | Estimated runtime VRAM before library and headroom |
 | --- | ---: | ---: | ---: |
 | `small` | 1,024 | 512 | 6 GiB |
 | `standard` | 4,096 | 2,048 | 12 GiB |
@@ -58,7 +58,7 @@ The estimate is scaled by learner and interface:
 | --- | --- |
 | PPO, explicit commands | 2.0 |
 | PPO, latent commands | 1.6 |
-| World-model learners, latent commands | 1.25 |
+| Model-based learners, latent commands | 1.25 |
 | DiffSR policy learner | An additional 1.15 |
 
 PPO uses the environment count and retains its existing minibatch settings;
@@ -116,7 +116,7 @@ runs on an H200 and three other GPU tiers, see the
 
 ```bash
 pixi run -e isaaclab imitationlab train --policy supermimic --data "$BANK" \
-  --num-envs 2048 agent.wm.wm_batch_size=1024 agent.wm.imagine_batch=1024
+  --num-envs 2048 agent.mbrl.dynamics_batch_size=1024 agent.mbrl.imagine_batch=1024
 ```
 
 ## What is recorded
@@ -165,7 +165,7 @@ Startup and the warmup iterations are excluded. At least two complete
 iterations must be measured. Each trial must exit successfully, write finite
 checkpoint tensors, and update every saved optimizer.
 
-World-model warmup is set to zero in these disposable trials so actor and
+Dynamics warmup is set to zero in these disposable trials so actor and
 critic work is included. New public G1 runs also use zero warmup through the
 shared fast defaults. Trials use seed 42 and local file logging.
 

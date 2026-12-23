@@ -24,10 +24,10 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""The foot-contact term of the imagined reward (``wm.contact_reward``; ``wm.ref_contact_fix``).
+"""The foot-contact term of the imagined reward (``mbrl.contact_reward``; ``mbrl.ref_contact_fix``).
 
 InstantTrack's contact reward, with BlinkMimic's reference contact from each clip's own
-floor, as NDM Gym ports them: a term of the world model's reward only, which matches a
+floor, as NDM Gym ports them: a term of the imagined reward only, which matches a
 smooth contact indicator of each foot to the reference's contact state and rewards a
 low horizontal foot speed while the reference foot is down. The env's reward, which
 evaluation scores, is unchanged.
@@ -52,9 +52,9 @@ CONTACT_WIDTH = 0.005
 SLIP_SPEED = 0.3
 """Horizontal foot speed (m/s) of the slip kernel."""
 FLOOR_QUANTILE = 0.05
-"""``wm.ref_contact_fix``: a clip's floor is this quantile of each foot's height in the clip."""
+"""``mbrl.ref_contact_fix``: a clip's floor is this quantile of each foot's height in the clip."""
 FLOOR_MARGIN = 0.015
-"""``wm.ref_contact_fix``: a reference foot is down below its clip's floor plus this (m)..."""
+"""``mbrl.ref_contact_fix``: a reference foot is down below its clip's floor plus this (m)..."""
 STANCE_SPEED = 0.5
 """... and slower than this horizontally (m/s)."""
 
@@ -116,7 +116,7 @@ def _clip_quantile_sorted(
 @torch.no_grad()
 def reference_contact(library, calibrated: bool, chunk: int = 65536) -> Tensor:
     """Each bank row's reference foot contact (rows, 2), bool: the foot below
-    ``CONTACT_Z``; with ``calibrated`` (``wm.ref_contact_fix``) below its clip's floor
+    ``CONTACT_Z``; with ``calibrated`` (``mbrl.ref_contact_fix``) below its clip's floor
     (``FLOOR_QUANTILE`` of that foot's height in the clip) plus ``FLOOR_MARGIN`` and
     slower than ``STANCE_SPEED`` horizontally, since the retargeted feet of some clips
     sit about 1 cm higher. Heights and speeds are FK link-origin values of the

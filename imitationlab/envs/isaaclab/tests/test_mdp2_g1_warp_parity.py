@@ -526,13 +526,13 @@ def test_critic_features_and_goal(bank):
     close(latent_critic, torch.cat((features, command), -1))
 
 
-def test_wm_observations(bank):
+def test_state_observations(bank):
     states, actions, proprio = (bank.rand(WORLDS, 10, d) for d in (71, 29, 99))
     length = torch.arange(WORLDS, device=bank.device)
     widths = (130, 580, 290, 3, 33, 1, 990)
     out = [bank.rand(WORLDS, width) for width in widths]
     launch(
-        wt.g1_wm_obs_kernel, (WORLDS, 10), bank.device,
+        wt.g1_state_obs_kernel, (WORLDS, 10), bank.device,
         f32(states), f32(actions), f32(proprio), bank.wrank, bank.wframe, i32(length),
         f32(bank.context), *(f32(o) for o in out),
     )  # fmt: skip

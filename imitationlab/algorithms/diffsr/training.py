@@ -4,16 +4,16 @@ from __future__ import annotations
 
 from torch import Tensor
 
-from imitationlab.algorithms.common.world_model.config import WMBPTTConfig
-from imitationlab.algorithms.common.world_model.task import WorldModelTask
+from imitationlab.algorithms.common.model_based.config import ModelBasedConfig
+from imitationlab.algorithms.common.model_based.task import DynamicsTask
 from imitationlab.algorithms.diffsr.dynamics import DiffSRDynamics
 
 
-def build_dynamics(task: WorldModelTask, config: WMBPTTConfig) -> DiffSRDynamics:
-    # World-model input consists of state features, action, and sim context.
-    action_end = task.wm_input_dim - task.context_dim
+def build_dynamics(task: DynamicsTask, config: ModelBasedConfig) -> DiffSRDynamics:
+    # Dynamics-model input consists of state features, action, and sim context.
+    action_end = task.dynamics_input_dim - task.context_dim
     return DiffSRDynamics(
-        task.wm_input_dim,
+        task.dynamics_input_dim,
         task.increment_dim,
         (action_end - task.action_dim, action_end),
         feature_dim=config.diffsr_feature_dim,
@@ -28,8 +28,8 @@ def dynamics_loss(
     window: dict[str, Tensor],
     steps: int,
     dynamics: DiffSRDynamics,
-    task: WorldModelTask,
-    config: WMBPTTConfig,
+    task: DynamicsTask,
+    config: ModelBasedConfig,
     metrics: dict[str, list],
 ) -> Tensor:
     """Add the one-step denoising loss on valid, teacher-forced transitions."""
@@ -39,13 +39,13 @@ def dynamics_loss(
     next_states = window["next_state"][:, :steps].reshape(rows, -1)
     actions = window["action"][:, :steps].reshape(rows, -1)
     context = window["context"][:, :1].expand(batch_size, steps, -1).reshape(rows, -1)
-    inputs = task.wm_input(states, actions, context)
+    inputs = task.dynamics_input(states, actions, context)
     denoise, _ = dynamics.denoising_loss(
         inputs,
         task.increment(states, next_states),
         window["valid"][:, :steps].reshape(-1),
         bf16=config.bf16,
     )
-    metrics["wm/readout_loss"].append(readout.detach())
-    metrics["wm/denoise_loss"].append(denoise.detach())
+    metrics["dynamics/readout_loss"].append(readout.detach())
+    metrics["dynamics/denoise_loss"].append(denoise.detach())
     return readout + config.diffsr_denoise_coeff * denoise

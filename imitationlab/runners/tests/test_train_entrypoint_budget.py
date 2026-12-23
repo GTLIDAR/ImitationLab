@@ -113,10 +113,10 @@ def test_signal_handler_ignores_repeated_sigterm():
             signal.signal(sig, previous)
 
 
-def test_wmbptt_compile_options_come_before_the_env() -> None:
+def test_mbrl_compile_options_come_before_the_env() -> None:
     """The motion-data helpers compile during env setup, and
-    ``wm.elementwise_3x3`` refuses a process that has compiled."""
+    ``mbrl.elementwise_3x3`` refuses a process that has compiled."""
     source = (_RUNNERS / "train_impl.py").read_text()
-    assert source.index("apply_compile_options(agent_cfg.wm)") < source.index(
+    assert source.index("apply_compile_options(agent_cfg.mbrl)") < source.index(
         "gym.make(args_cli.task, cfg=env_cfg)"
     )

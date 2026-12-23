@@ -557,7 +557,7 @@ def test_failure_share_may_change_between_segments() -> None:
 
 
 class _Agent:
-    """The checkpoint seam of WMBPTT, and nothing else of it."""
+    """The checkpoint seam of MBRL, and nothing else of it."""
 
     def __init__(self) -> None:
         self.loaded = None

@@ -25,7 +25,7 @@ GENERIC_AGENT_ENTRY_POINT = "agent_cfg_entry_point"
 #: record stores the key it used (``--agent``).
 ENTRY_POINT_ALGORITHM_MAP = {
     "ppo_cfg_entry_point": "PPO",
-    "wmbptt_cfg_entry_point": "WMBPTT",
+    "mbrl_cfg_entry_point": "MBRL",
 }
 
 

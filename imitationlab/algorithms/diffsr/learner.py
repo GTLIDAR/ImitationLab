@@ -13,9 +13,9 @@ class DiffSR(SuperMimic):
     """Fit diffusion spectral features and use their mean readout for BPTT."""
 
     def _construct_dynamics(self) -> nn.Module:
-        if self.config.wm.dynamics_model != "diffsr":
+        if self.config.mbrl.dynamics_model != "diffsr":
             return super()._construct_dynamics()
-        return build_dynamics(self.task, self.config.wm)
+        return build_dynamics(self.task, self.config.mbrl)
 
     def _extra_dynamics_loss(
         self,
@@ -24,8 +24,8 @@ class DiffSR(SuperMimic):
         k: int,
         metrics: dict[str, list],
     ) -> Tensor:
-        wm = self.config.wm
-        if wm.dynamics_model != "diffsr":
+        mbrl = self.config.mbrl
+        if mbrl.dynamics_model != "diffsr":
             return super()._extra_dynamics_loss(loss, win, k, metrics)
         assert isinstance(self.dynamics, DiffSRDynamics)
-        return dynamics_loss(loss, win, k, self.dynamics, self.task, wm, metrics)
+        return dynamics_loss(loss, win, k, self.dynamics, self.task, mbrl, metrics)

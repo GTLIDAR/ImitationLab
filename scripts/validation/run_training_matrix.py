@@ -20,15 +20,15 @@ import time
 
 POLICIES = ("ppo", "supermimic", "svg", "diffsr")
 INTERFACES = ("explicit", "fsq", "spectral")
-SMALL_WORLD_MODEL = [
-    "agent.wm.min_replay_steps=64",
-    "agent.wm.wm_batch_size=32",
-    "agent.wm.imagine_batch=32",
-    "agent.wm.horizon=4",
-    "agent.wm.wm_hidden=[64,64,64]",
-    "agent.wm.actor_hidden=[64,64,64]",
-    "agent.wm.critic_hidden=[64,64]",
-    "agent.wm.wm_warmup_iters=0",
+SMALL_MODEL_BASED = [
+    "agent.mbrl.min_replay_steps=64",
+    "agent.mbrl.dynamics_batch_size=32",
+    "agent.mbrl.imagine_batch=32",
+    "agent.mbrl.horizon=4",
+    "agent.mbrl.dynamics_hidden=[64,64,64]",
+    "agent.mbrl.actor_hidden=[64,64,64]",
+    "agent.mbrl.critic_hidden=[64,64]",
+    "agent.mbrl.dynamics_warmup_iters=0",
 ]
 
 
@@ -349,7 +349,7 @@ def main() -> int:
                 if interface != "explicit":
                     argv += ["--encoder", str(encoders[interface])]
                 if policy != "ppo":
-                    argv += SMALL_WORLD_MODEL
+                    argv += SMALL_MODEL_BASED
                 result["train"] = run(f"{label}-train", argv)
                 try:
                     if result["train"]["exit_code"]:

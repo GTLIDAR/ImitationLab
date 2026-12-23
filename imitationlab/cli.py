@@ -228,12 +228,12 @@ def _run_evaluate(args, rest: list[str]) -> int:
         )
     previous = saved.get("argv", [])
     algo = (
-        ("PPO" if saved["policy"] == "ppo" else "WMBPTT")
+        ("PPO" if saved["policy"] == "ppo" else "MBRL")
         if saved.get("policy")
         else flag_value(previous, "--algo", flag_value(previous, "--algorithm", "PPO"))
     )
     if args.policy:
-        algo = "PPO" if args.policy == "ppo" else "WMBPTT"
+        algo = "PPO" if args.policy == "ppo" else "MBRL"
     task = saved.get("task") or flag_value(previous, "--task", DEFAULT_TASK)
     seed = args.seed if args.seed is not None else saved.get("seed")
     if seed is None:
@@ -275,7 +275,7 @@ def _run_evaluate(args, rest: list[str]) -> int:
     if is_eager_task(task):
         evaluation_settings = [
             "env.step_mode=eager",
-            "env.wm_only_observations=false",
+            "env.state_only_observations=false",
             "env.reset_fail_share=0.0",
             'env.reset_exclude_names_file=""',
             "env.persist_reset_stats=false",

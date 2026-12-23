@@ -2,7 +2,7 @@
 
 A file holds one command-line token per line, exactly as it would be typed: an argparse flag
 and its value on two lines or on one (``--num-envs 4096``), a Hydra override on one line
-(``agent.wm.gamma=0.97``). Blank lines and lines that start with ``#`` are skipped. Two more
+(``agent.mbrl.gamma=0.97``). Blank lines and lines that start with ``#`` are skipped. Two more
 line forms exist:
 
 * ``--args-file other.args`` includes another file, resolved against the including file's

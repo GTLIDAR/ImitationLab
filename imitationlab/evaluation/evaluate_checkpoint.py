@@ -63,7 +63,7 @@ parser.add_argument(
     default="PPO",
     choices=[
         "PPO",
-        "WMBPTT",
+        "MBRL",
     ],
 )
 parser.add_argument("--checkpoint", type=Path, default=None)
@@ -80,7 +80,7 @@ parser.add_argument("--output-jsons", type=Path, nargs="+", default=None)
 # Off by default. Every (--checkpoints[b], --output-jsons[b]) pair is one block
 # of len(--trajectory-ranks) envs, all in one simulator: env b * C + c plays
 # rank c under block b's checkpoint (evaluation/grouped_eval.py, NDM Gym's
-# evaluate_group). A checkpoint listed twice is two repeats. WMBPTT only;
+# evaluate_group). A checkpoint listed twice is two repeats. MBRL only;
 # --num-envs must be C times the number of blocks.
 parser.add_argument("--grouped", action="store_true", default=False)
 # With --grouped only: the seed index of every block, parallel to --checkpoints,
@@ -468,7 +468,7 @@ from imitationlab.evaluation.env_access import (
     G1EvalEnvProtocol,
     unwrap_imitation_env,
 )
-from imitationlab.algorithms import PPO, WMBPTT
+from imitationlab.algorithms import PPO, MBRL
 from tensordict import TensorDictBase
 from tensordict.nn import InteractionType
 from torchrl.envs import Compose, RewardSum, StepCounter, TransformedEnv
@@ -484,7 +484,7 @@ from imitationlab.runners.env_binding import apply_motion_data, bind_env_config
 
 ALGORITHM_CLASS_MAP = {
     "PPO": PPO,
-    "WMBPTT": WMBPTT,
+    "MBRL": MBRL,
 }
 
 
@@ -1046,8 +1046,8 @@ def _write_csv(summary: dict[str, Any], output_csv: Path, *, append: bool) -> No
 
 def _validate_grouped_args(blocks: int) -> None:
     """``--grouped`` scores the plain replica rollout; refuse what it cannot do."""
-    if args_cli.algorithm != "WMBPTT":
-        raise ValueError("--grouped runs WMBPTT policies only.")
+    if args_cli.algorithm != "MBRL":
+        raise ValueError("--grouped runs MBRL policies only.")
     if args_cli.checkpoints is None:
         raise ValueError(
             "--grouped takes --checkpoints and --output-jsons, one pair per block."
@@ -1143,7 +1143,9 @@ def _evaluate_grouped(
         policy_runs,
         rollout,
     )
-    from imitationlab.algorithms.common.world_model.learner import WMPolicy  # noqa: PLC0415
+    from imitationlab.algorithms.common.model_based.learner import (  # noqa: PLC0415
+        ModelBasedPolicy,
+    )
     from tensordict.nn import TensorDictModule  # noqa: PLC0415
 
     reference_arrays = _packed_reference_metadata(env_cfg)
@@ -1155,9 +1157,9 @@ def _evaluate_grouped(
         print(f"[INFO] Loading checkpoint: {path}")
         load_for_inference(agent, path)
         deployed = agent.collector_policy.module
-        if not isinstance(deployed, WMPolicy):
+        if not isinstance(deployed, ModelBasedPolicy):
             raise TypeError(
-                f"--grouped expects a WMPolicy, got {type(deployed).__name__}."
+                f"--grouped expects a ModelBasedPolicy, got {type(deployed).__name__}."
             )
         actors.append(copy.deepcopy(deployed.actor).eval())
         bf16.append(bool(deployed.bf16))

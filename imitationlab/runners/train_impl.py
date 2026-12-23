@@ -72,8 +72,8 @@ from imitationlab.envs.isaaclab.envs.torchrl_adapter import (
     attach_terminal_obs_reader,
 )
 from imitationlab.evaluation.video_capture import attach_video_capture
-from imitationlab.algorithms import PPO, WMBPTT
-from imitationlab.algorithms.common.world_model.speed_options import (
+from imitationlab.algorithms import PPO, MBRL
+from imitationlab.algorithms.common.model_based.speed_options import (
     apply_compile_options,
 )
 from imitationlab.algorithms.common.config import AlgorithmConfig, TrainerConfig
@@ -103,7 +103,7 @@ warnings.filterwarnings(
 logger = logging.getLogger(__name__)
 logging.getLogger("imitationlab.data_tools").setLevel(logging.WARNING)
 
-ALGORITHM_CLASS_MAP = {"PPO": PPO, "WMBPTT": WMBPTT}
+ALGORITHM_CLASS_MAP = {"PPO": PPO, "MBRL": MBRL}
 
 
 def _render_frame_to_numpy(frame):
@@ -436,10 +436,10 @@ def train(
             agent_cfg.collector.total_frames = aligned_total_frames
     if not agent_cfg.logger.log_dir:
         learner = args_cli.algorithm.lower()
-        if args_cli.algorithm == "WMBPTT":
-            if agent_cfg.wm.dynamics_model == "diffsr":
+        if args_cli.algorithm == "MBRL":
+            if agent_cfg.mbrl.dynamics_model == "diffsr":
                 learner = "diffsr"
-            elif agent_cfg.wm.actor_source == "real":
+            elif agent_cfg.mbrl.actor_source == "real":
                 learner = "svg"
             else:
                 learner = "supermimic"
@@ -541,9 +541,9 @@ def train(
         )
         print(f"[INFO] Recording videos during training to: {video_capture.directory}")
 
-    # WMBPTT's process-wide compile options come first: env helpers compile.
-    if args_cli.algorithm == "WMBPTT":
-        apply_compile_options(agent_cfg.wm)
+    # MBRL's process-wide compile options come first: env helpers compile.
+    if args_cli.algorithm == "MBRL":
+        apply_compile_options(agent_cfg.mbrl)
 
     # create isaac environment
     env = gym.make(args_cli.task, cfg=env_cfg)
@@ -571,14 +571,14 @@ def train(
     )
 
     agent_class = ALGORITHM_CLASS_MAP[args_cli.algorithm]
-    if args_cli.algorithm == "WMBPTT":
+    if args_cli.algorithm == "MBRL":
         from imitationlab.algorithms import DiffSR, SVG, SuperMimic
 
         agent_class = (
             DiffSR
-            if agent_cfg.wm.dynamics_model == "diffsr"
+            if agent_cfg.mbrl.dynamics_model == "diffsr"
             else SVG
-            if agent_cfg.wm.actor_source == "real"
+            if agent_cfg.mbrl.actor_source == "real"
             else SuperMimic
         )
     agent_kwargs = {}

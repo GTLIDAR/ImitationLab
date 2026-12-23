@@ -14,6 +14,6 @@ gym.register(
         "env_cfg_entry_point": "imitationlab.envs.isaaclab.tasks.mdp2.g1.cfg:ImitationG1EnvCfg",
         "agent_cfg_entry_point": f"{agents.__name__}.ppo_cfg:G1PPOConfig",
         "ppo_cfg_entry_point": f"{agents.__name__}.ppo_cfg:G1PPOConfig",
-        "wmbptt_cfg_entry_point": f"{agents.__name__}.wmbptt_cfg:G1WMBPTTConfig",
+        "mbrl_cfg_entry_point": f"{agents.__name__}.mbrl_cfg:G1MBRLConfig",
     },
 )

@@ -41,7 +41,7 @@ from torchrl.envs import (
 )
 
 from imitationlab import algorithms
-from imitationlab.algorithms import PPO, WMBPTT, PPOTrainerConfig
+from imitationlab.algorithms import PPO, MBRL, PPOTrainerConfig
 from imitationlab.runners.algorithm_runtime import AlgorithmRuntime, TrainingMetadata
 from imitationlab.algorithms.common.config import AlgorithmConfig
 from imitationlab.algorithms.common.logging_utils import (
@@ -283,14 +283,14 @@ def test_file_summary_flags_a_backend_with_no_rows(tmp_path, caplog):
     assert "has received no metric rows" in caplog.text
 
 
-def test_wmbptt_flush_carries_the_common_entries():
-    agent = WMBPTT.__new__(WMBPTT)
+def test_mbrl_flush_carries_the_common_entries():
+    agent = MBRL.__new__(MBRL)
     agent.config = SimpleNamespace(device="cpu")
     agent._frames_processed = 8
     agent._episode_length = torch.zeros(2)
     agent._episode_return = torch.zeros(2)
     agent._episode_sums = torch.zeros(3)
-    agent._wm_eval = dict
+    agent._dynamics_eval = dict
     agent._lr_factor = lambda: 1.0
     done = torch.tensor([False, True])
     for _ in range(3):
@@ -311,8 +311,8 @@ def test_wmbptt_flush_carries_the_common_entries():
     )
 
 
-def test_wmbptt_reads_live_env_scalars_not_the_log_channel():
-    agent = WMBPTT.__new__(WMBPTT)
+def test_mbrl_reads_live_env_scalars_not_the_log_channel():
+    agent = MBRL.__new__(MBRL)
     agent.env = SimpleNamespace(
         log_infos=deque([{"Metrics/reference/mpjpe_l_mm": 0.0}]),
         live_log_metrics=lambda: {"TrainHealth/x": torch.tensor(2.0)},
@@ -337,7 +337,7 @@ def _enclosing_calls(tree: ast.Module):
 
 
 def _scan():
-    for name in ("ppo", "supermimic", "svg", "diffsr", "common/world_model"):
+    for name in ("ppo", "supermimic", "svg", "diffsr", "common/model_based"):
         for path in sorted((ALGORITHM_DIR / name).glob("*.py")):
             rel = path.relative_to(ALGORITHM_DIR).as_posix()
             source = path.read_text()

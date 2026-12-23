@@ -8,8 +8,8 @@ _EXPORTS = {
     "SuperMimic": ".supermimic",
     "SVG": ".svg",
     "DiffSR": ".diffsr",
-    "WMBPTT": ".world_model",
-    "WMBPTTTrainerConfig": ".common.world_model.config",
+    "MBRL": ".model_based",
+    "ModelBasedTrainerConfig": ".common.model_based.config",
 }
 
 __all__ = list(_EXPORTS)

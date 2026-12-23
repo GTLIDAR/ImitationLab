@@ -179,13 +179,13 @@ For `POLICY=supermimic`, `POLICY=svg`, or `POLICY=diffsr`, append these smaller
 model and batch settings to the command.
 
 ```text
-agent.collector.total_frames=1088 agent.wm.min_replay_steps=64
-agent.wm.wm_batch_size=32 agent.wm.imagine_batch=32 agent.wm.horizon=4
-agent.wm.wm_hidden=[64,64,64] agent.wm.actor_hidden=[64,64,64]
-agent.wm.critic_hidden=[64,64]
+agent.collector.total_frames=1088 agent.mbrl.min_replay_steps=64
+agent.mbrl.dynamics_batch_size=32 agent.mbrl.imagine_batch=32 agent.mbrl.horizon=4
+agent.mbrl.dynamics_hidden=[64,64,64] agent.mbrl.actor_hidden=[64,64,64]
+agent.mbrl.critic_hidden=[64,64]
 ```
 
-These world-model runs updated at 1,024 collected transitions. PPO updated at
+These model-based runs updated at 1,024 collected transitions. PPO updated at
 384. `TORCHDYNAMO_DISABLE=1` avoids the compiler cold start during the smoke.
 The launcher still selects the packed training configuration, including the
 CUDA graph simulator step.

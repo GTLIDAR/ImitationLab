@@ -23,7 +23,7 @@ def test_row_reads_settled_means_and_sums_success() -> None:
             "Metrics/reference/reset_return_norm_undiscounted": 0.7,
         }
     )
-    row = row_from_eval(summary, arm="wm", frames=100, seconds=5400.0)
+    row = row_from_eval(summary, arm="mbrl", frames=100, seconds=5400.0)
     assert row["hours"] == 1.5
     assert row["mpjpe_l_mm"] == 30.0 and row["mpjpe_g_mm"] == 120.0
     assert row["success"] == pytest.approx(0.7)
@@ -54,8 +54,8 @@ def test_sonic_release_schema_is_read() -> None:
 def test_eval_json_for_reads_both_naming_conventions(tmp_path) -> None:
     ckpt = tmp_path / "model_step_250.pt"
     assert eval_json_for(ckpt, tmp_path) is None
-    (tmp_path / "wm_z_seed0_milestone_f250.json").write_text("{}")
-    (tmp_path / "wm_z_seed0_milestone_f2500.json").write_text("{}")
-    assert eval_json_for(ckpt, tmp_path).name == "wm_z_seed0_milestone_f250.json"
+    (tmp_path / "mbrl_z_seed0_milestone_f250.json").write_text("{}")
+    (tmp_path / "mbrl_z_seed0_milestone_f2500.json").write_text("{}")
+    assert eval_json_for(ckpt, tmp_path).name == "mbrl_z_seed0_milestone_f250.json"
     (tmp_path / "model_step_250.json").write_text("{}")
     assert eval_json_for(ckpt, tmp_path).name == "model_step_250.json"

@@ -546,7 +546,7 @@ def install_reset_stats_persistence(agent, env) -> None:
     statistics that restart at every segment are the behaviour the option exists
     to remove, and on a chain that would otherwise go unnoticed.
 
-    ``_checkpoint_payload`` is WMBPTT's single source for its full checkpoints,
+    ``_checkpoint_payload`` is MBRL's single source for its full checkpoints,
     periodic or final; an agent without it is refused rather than left unsaved.
     """
     if not getattr(env.cfg, "persist_reset_stats", False):

@@ -53,11 +53,11 @@ checkpoint.
 | `--policy` | Update |
 | --- | --- |
 | `supermimic` (default) | SuperMimic-style BPTT through imagined rollouts with a value bootstrap |
-| `svg` | Pathwise gradients through the world model along recorded simulator windows, with noise inference and an imagined critic |
+| `svg` | Pathwise gradients through the dynamics model along recorded simulator windows, with noise inference and an imagined critic |
 | `diffsr` | BPTT through imagined rollouts of a DiffSR spectral dynamics model of the low-level state, using its differentiable mean readout |
 | `ppo` | Clipped policy updates from simulator rollouts |
 
-`supermimic`, `svg`, and `diffsr` are the world-model learners. The `diffsr`
+`supermimic`, `svg`, and `diffsr` are the model-based learners. The `diffsr`
 policy learner models low-level dynamics; it is separate from the spectral
 command encoder.
 
@@ -154,7 +154,7 @@ latent with the DiffSR dynamics learner.
 | --- | --- |
 | `--dry-run` | Print the resolved trainer command and exit |
 | `--num-envs` | Set the environment count, for example for a smaller run |
-| `agent.wm.imagine_batch`, `agent.wm.wm_batch_size` | Set the world-model learners' batch sizes |
+| `agent.mbrl.imagine_batch`, `agent.mbrl.dynamics_batch_size` | Set the model-based learners' batch sizes |
 | `agent.collector.total_frames` | Set a frame budget |
 | `agent.save_interval` | Set the checkpoint interval |
 | `agent.logger.log_dir` | Choose another output location |
@@ -184,8 +184,8 @@ pixi run -e isaaclab imitationlab train --checkpoint "$RUN" --max-iterations 100
 
 The standard packed-bank configuration uses 4,096 environments and a captured
 G1 step for all four learners with explicit commands. Across explicit, FSQ,
-and spectral commands, the world-model learners share batches of 2,048, the
-same model and optimizer defaults, and zero world-model-only warmup
+and spectral commands, the model-based learners share batches of 2,048, the
+same model and optimizer defaults, and zero dynamics-only warmup
 iterations. Policy updates start once the initial replay is collected. These
 learner defaults also apply when training from an NPZ manifest.
 
@@ -219,7 +219,7 @@ an existing run restores its original normalization and network settings.
 
 **SVG foot-contact term (experimental).** SVG can opt into the foot-contact
 training term used by the SuperMimic recipe with
-`agent.wm.contact_reward=0.25 agent.wm.ref_contact_fix=true`. It applies to
+`agent.mbrl.contact_reward=0.25 agent.mbrl.ref_contact_fix=true`. It applies to
 imagined and recorded-window learner rewards; simulator rewards and evaluation
 stay unchanged. Recorded terminal transitions retain their measured
 environment reward because the next replay state belongs to the reset episode.
@@ -227,8 +227,8 @@ This option remains off by default.
 
 **SVG CUDA graph updates (experimental).** Pathwise SVG with its default
 imagined critic can also opt into CUDA graph updates with
-`agent.wm.no_sync=true agent.wm.fused_adam=true agent.wm.update_graphs=true
-agent.wm.graph_early=true`. Recent replay-window sampling follows the GPU
+`agent.mbrl.no_sync=true agent.mbrl.fused_adam=true agent.mbrl.update_graphs=true
+agent.mbrl.graph_early=true`. Recent replay-window sampling follows the GPU
 write head as the buffer fills and wraps. Early capture uses a different
 random sampling stream from the ordinary loop. Recorded critics and REBAR
 remain unsupported with these options. Tracking improvements must be measured

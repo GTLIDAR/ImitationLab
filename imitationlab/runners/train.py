@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 ALGORITHMS = (
     "PPO",
-    "WMBPTT",
+    "MBRL",
 )
 
 

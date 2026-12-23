@@ -3,8 +3,8 @@
 import pytest
 import torch
 
-from imitationlab.algorithms.common.world_model.learner import _network_to
-from imitationlab.algorithms.common.world_model.networks import RunningNorm
+from imitationlab.algorithms.common.model_based.learner import _network_to
+from imitationlab.algorithms.common.model_based.networks import RunningNorm
 
 
 @pytest.mark.skipif(

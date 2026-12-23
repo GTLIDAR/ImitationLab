@@ -28,13 +28,13 @@ __all__ = ["G1TrackingEnv", "ImitationG1EnvCfg", "build_cfg", "make_imitation_g1
 MAX_BODY_TABLE_ROWS = 50_000
 
 _TERMINATIONS = ("time_out", "reference_finished", "tracking_failed")
-_WM_GROUP = "wm"
+_STATE_GROUP = "state"
 
 
 class _G1TrackingMixin:
     """The G1 MDP on ``TrackingEnv``; see the module docstring."""
 
-    terminal_env_group = _WM_GROUP
+    terminal_env_group = _STATE_GROUP
 
     def __init__(self, cfg, render_mode=None, **kwargs):
         cfg.resolve()
@@ -103,23 +103,29 @@ class _G1TrackingMixin:
             )
 
         observations = {
-            _WM_GROUP: group(
+            _STATE_GROUP: group(
                 root_state=(self._g1_obs_root_state, 130),
-                joint_state=(functools.partial(self._g1_obs_wm, "joint_state"), 580),
-                last_action=(functools.partial(self._g1_obs_wm, "last_action"), 290),
+                joint_state=(
+                    functools.partial(self._g1_obs_state, "joint_state"),
+                    580,
+                ),
+                last_action=(
+                    functools.partial(self._g1_obs_state, "last_action"),
+                    290,
+                ),
                 reference_cursor=(
-                    functools.partial(self._g1_obs_wm, "reference_cursor"),
+                    functools.partial(self._g1_obs_state, "reference_cursor"),
                     3,
                 ),
-                sim_context=(functools.partial(self._g1_obs_wm, "sim_context"), 33),
-                push_flag=(functools.partial(self._g1_obs_wm, "push_flag"), 1),
+                sim_context=(functools.partial(self._g1_obs_state, "sim_context"), 33),
+                push_flag=(functools.partial(self._g1_obs_state, "push_flag"), 1),
                 proprio_history=(
-                    functools.partial(self._g1_obs_wm, "proprio_history"),
+                    functools.partial(self._g1_obs_state, "proprio_history"),
                     990,
                 ),
             )
         }
-        if not self.cfg.wm_only_observations:
+        if not self.cfg.state_only_observations:
             skill = self.g1_skill
             command = 730 if skill is None else int(skill.command_dim)
             observations["policy"] = group(
@@ -275,7 +281,7 @@ class _G1TrackingMixin:
             cfg.command_interface.reference, "transition_metric_window_steps", 200
         )
         self._g1_ewma_decay = 1.0 - 1.0 / float(window)
-        self._g1_wm = {
+        self._g1_state_obs = {
             "root_state": zeros(n, 130),
             "joint_state": zeros(n, 580),
             "last_action": zeros(n, 290),
@@ -284,7 +290,7 @@ class _G1TrackingMixin:
             "push_flag": zeros(n, 1),
             "proprio_history": zeros(n, 990),
         }
-        if not cfg.wm_only_observations:
+        if not cfg.state_only_observations:
             command = 730 if self.g1_skill is None else int(self.g1_skill.command_dim)
             self._g1_policy = zeros(n, 990 + command)
             self._g1_critic = zeros(n, 184 + command)
@@ -674,7 +680,7 @@ class _G1TrackingMixin:
     # -- observations ----------------------------------------------------------
 
     def _g1_obs_root_state(self):
-        """Fill every ``wm`` buffer; the other ``wm`` terms follow and read them."""
+        """Fill every ``state`` buffer; the other ``state`` terms follow and read them."""
         import warp as wp
 
         from imitationlab.envs.isaaclab.tasks.mdp2.g1 import warp_terms
@@ -682,7 +688,7 @@ class _G1TrackingMixin:
         v = self._g1_wp
         self._g1_update_cursor()
         self._g1_launch(
-            warp_terms.g1_wm_obs_kernel,
+            warp_terms.g1_state_obs_kernel,
             [
                 v(self.g1_states),
                 v(self.g1_actions),
@@ -691,14 +697,14 @@ class _G1TrackingMixin:
                 v(self._g1_frame),
                 v(self._g1_episode_step, wp.int32),
                 v(self.g1_context),
-                *(v(buffer, wp.float32) for buffer in self._g1_wm.values()),
+                *(v(buffer, wp.float32) for buffer in self._g1_state_obs.values()),
             ],
             dim=(self.num_envs, 10),
         )
-        return self._g1_wm["root_state"]
+        return self._g1_state_obs["root_state"]
 
-    def _g1_obs_wm(self, name):
-        return self._g1_wm[name]
+    def _g1_obs_state(self, name):
+        return self._g1_state_obs[name]
 
     def _g1_command(self):
         return self.g1_task.goal(
@@ -811,13 +817,13 @@ class _G1TrackingMixin:
     def terminal_observation_is_post_step(self) -> bool:
         """True; the qualification tools read this before they touch the env.
 
-        They need the policy and critic groups, which ``wm_only_observations``
+        They need the policy and critic groups, which ``state_only_observations``
         removes, so the read itself refuses that mode.
         """
-        if self.cfg.wm_only_observations:
+        if self.cfg.state_only_observations:
             raise ValueError(
                 "Environment qualification needs every observation group; run it "
-                "with env.wm_only_observations=false."
+                "with env.state_only_observations=false."
             )
         return True
 
@@ -880,20 +886,20 @@ class _G1TrackingMixin:
             for column, name in enumerate(_TERMINATIONS)
         }
 
-    def make_eval_probe(self, wm, run_dir):
-        """``wm.eprobe_share``: the evaluation probe of a WMBPTT run on this env."""
+    def make_eval_probe(self, mbrl, run_dir):
+        """``mbrl.eprobe_share``: the evaluation probe of an MBRL run on this env."""
         if self.g1_skill is not None:
             raise ValueError(
-                "wm.eprobe_share sweeps the explicit-goal policy; the latent env "
+                "mbrl.eprobe_share sweeps the explicit-goal policy; the latent env "
                 "has no probe."
             )
         if self.cfg.pinned_reset:
             raise ValueError(
-                "wm.eprobe_share focuses the sampled resets; pinned_reset samples none."
+                "mbrl.eprobe_share focuses the sampled resets; pinned_reset samples none."
             )
-        from imitationlab.evaluation.world_model.g1_eval_probe import EvalProbe
+        from imitationlab.evaluation.dynamics.g1_eval_probe import EvalProbe
 
-        return EvalProbe(self, wm, run_dir)
+        return EvalProbe(self, mbrl, run_dir)
 
     def _g1_write_pinned(self, ranks, start_frame):
         clips = int(self._g1_length.numel())

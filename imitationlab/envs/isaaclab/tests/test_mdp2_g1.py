@@ -156,14 +156,16 @@ def test_observations_and_rewards_match_the_task_model(manifest):
             _close(obs["policy"]["features"], torch.cat((history.flatten(1), goal), -1))
             critic = mdp.critic_features(state, context, rank, frame)
             _close(obs["critic"]["features"], torch.cat((critic, goal), -1))
-            wm = env.g1_task.read_obs(obs["wm"])
-            _close(wm["hist_states"], env.g1_states)
-            _close(wm["state"], state)
-            _close(wm["hist_actions"], env.g1_actions)
-            _close(wm["context"], context)
-            assert torch.equal(wm["rank"], rank) and torch.equal(wm["frame"], frame)
-            assert wm["episode_step"].tolist() == [step] * 4 and not wm["push"].any()
-            _close(obs["wm"]["proprio_history"], history.flatten(1))
+            rows = env.g1_task.read_obs(obs["state"])
+            _close(rows["hist_states"], env.g1_states)
+            _close(rows["state"], state)
+            _close(rows["hist_actions"], env.g1_actions)
+            _close(rows["context"], context)
+            assert torch.equal(rows["rank"], rank) and torch.equal(rows["frame"], frame)
+            assert (
+                rows["episode_step"].tolist() == [step] * 4 and not rows["push"].any()
+            )
+            _close(obs["state"]["proprio_history"], history.flatten(1))
             # The written targets are those of the public action mapping.
             ids = env.robot.find_joints(
                 list(env.robot.joint_names), preserve_order=True
@@ -197,11 +199,11 @@ def test_clip_end_publishes_the_old_episode_then_resets(manifest):
         terms = env.last_termination_terms()
         assert terms["reference_finished"].all()
         assert not terms["time_out"].any() and not terms["tracking_failed"].any()
-        final = env.g1_task.read_obs(extras["final_obs"]["wm"])
+        final = env.g1_task.read_obs(extras["final_obs"]["state"])
         assert final["frame"].tolist() == [last] * 2
         assert final["episode_step"].tolist() == [2] * 2
         _close(final["hist_actions"][:, -1], action)
-        after = env.g1_task.read_obs(obs["wm"])
+        after = env.g1_task.read_obs(obs["state"])
         assert after["frame"].tolist() == [last - 2] * 2
         assert after["episode_step"].tolist() == [0] * 2
         assert not after["hist_actions"].any()
@@ -225,7 +227,7 @@ def test_time_limit_truncates_on_its_own_step(manifest):
             assert env.episode_length_buf.tolist() == [step % 5] * 4
             assert env.g1_cursor()[1].tolist() == [step % 5] * 4
             if step % 5 == 0:
-                final = env.g1_task.read_obs(extras["final_obs"]["wm"])
+                final = env.g1_task.read_obs(extras["final_obs"]["state"])
                 assert final["frame"].tolist() == [5] * 4
                 assert extras["log"]["Episode_Termination/time_out"] == 1
 
@@ -340,7 +342,7 @@ def test_sampler_options_and_explicit_starts(manifest, tmp_path):
         obs, _ = env.reset_to_reference(ranks, frames)
         assert env.g1_cursor()[0].tolist() == ranks.tolist()
         assert env.g1_cursor()[1].tolist() == frames.tolist()
-        _close(obs["wm"]["reference_cursor"][:, 1].cpu(), frames.float())
+        _close(obs["state"]["reference_cursor"][:, 1].cpu(), frames.float())
         with pytest.raises(ValueError, match="following frame"):
             env.reset_to_reference(ranks, torch.full((32,), 1000))
         with pytest.raises(ValueError, match="outside the bank"):
@@ -353,16 +355,16 @@ def test_sampler_options_and_explicit_starts(manifest, tmp_path):
 
 
 @pytest.mark.gpu
-def test_disabled_terminations_and_wm_only(manifest):
+def test_disabled_terminations_and_state_only(manifest):
     cfg = _cfg(
         manifest,
         terminations_enabled=False,
-        wm_only_observations=True,
+        state_only_observations=True,
         episode_length_s=0.1,
     )
     with _env(cfg) as env:
         obs, _ = env.reset()
-        assert set(obs) == {"wm"}
+        assert set(obs) == {"state"}
         for step in range(25):
             obs, _, terminated, truncated, extras = env.step(
                 torch.full((4, 29), 3.0, device=env.device)
@@ -371,8 +373,8 @@ def test_disabled_terminations_and_wm_only(manifest):
         assert env.episode_length_buf.tolist() == [25] * 4
         rank, frame = env.g1_cursor()
         assert (frame <= env.g1_library.length[rank] - 1).all()
-        assert set(extras["final_obs"]) == {"wm"}
-        with pytest.raises(ValueError, match="wm_only_observations"):
+        assert set(extras["final_obs"]) == {"state"}
+        with pytest.raises(ValueError, match="state_only_observations"):
             _ = env.terminal_observation_is_post_step
 
 

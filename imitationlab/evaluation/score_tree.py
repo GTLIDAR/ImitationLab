@@ -22,7 +22,7 @@ checkpoint by cumulative frames and records the same count in it
 therefore read only when every checkpoint's recorded count equals its file
 name, no frame count repeats, and no run directory holds a checkpoint past the
 next one's first. A resume from an earlier checkpoint breaks the last rule: the
-first run's later files are then an abandoned branch. WMBPTT light checkpoints
+first run's later files are then an abandoned branch. MBRL light checkpoints
 (`policy_step_<N>.pt`) make that common, because a segment that dies between
 full files has light files past its resume point. Otherwise the tree is refused
 rather than guessed (a silent guess would put a curve's points at the wrong
@@ -61,7 +61,7 @@ __all__ = [
 ]
 
 _FRAME_DIR = re.compile(r"^f(\d+)$")
-# ``policy_step_<N>.pt`` is a WMBPTT light checkpoint: the deployed policy and
+# ``policy_step_<N>.pt`` is an MBRL light checkpoint: the deployed policy and
 # its counters, which is all a scoring cell reads.
 _STEP_FILE = re.compile(r"^(?:model|policy)_step_(\d+)\.pt$")
 

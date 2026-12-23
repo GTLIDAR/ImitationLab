@@ -225,7 +225,7 @@ def test_isolated_overflow_and_randomized_context(monkeypatch):
         assert final["_env_ids"].tolist() == [0] and final["valid"].tolist() == [False]
         assert rew[0] == 0 and torch.isfinite(rew).all()
         for group in (obs, final["obs"]):
-            assert all(torch.isfinite(v).all() for v in group["wm"].values())
+            assert all(torch.isfinite(v).all() for v in group["state"].values())
         torch.testing.assert_close(env.context[:, 0], mu)
         assert not torch.equal(env.context[0, 1:30], offsets[0])
         torch.testing.assert_close(env.context[1:, 1:30], offsets[1:])
@@ -275,7 +275,7 @@ def test_nonfinite_step_rows_are_safe_in_final_observations(monkeypatch):
         assert term[:3].all() and not trunc[:3].any() and trunc[3]
         assert not r[:3].any() and torch.isfinite(r).all()
         for group in (obs, final["obs"]):
-            assert all(torch.isfinite(v).all() for v in group["wm"].values())
+            assert all(torch.isfinite(v).all() for v in group["state"].values())
     finally:
         env.close()
 

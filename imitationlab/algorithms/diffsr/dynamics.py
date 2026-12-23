@@ -1,4 +1,4 @@
-"""DiffSR as the dynamics model of the world-model agent.
+"""DiffSR as the dynamics model of the model-based agent.
 
 The SuperMimic model ``DynamicsModel`` regresses the normalized state
 increment with a deterministic MLP, f(s, a, xi) -> d. This module learns the
@@ -31,13 +31,13 @@ import torch
 from torch import Tensor, nn
 
 from imitationlab.algorithms.diffsr import DiffSRBilinear
-from imitationlab.algorithms.common.world_model.networks import RunningNorm
+from imitationlab.algorithms.common.model_based.networks import RunningNorm
 
 
 class DiffSRDynamics(nn.Module):
     """p(increment | s, a, xi) by DiffSR, with a linear mean read-out.
 
-    ``action_slice`` locates the action inside the world-model input vector;
+    ``action_slice`` locates the action inside the dynamics-model input vector;
     the remaining coordinates (state features and sim context) are phi's
     state branch.
     """

@@ -50,11 +50,16 @@ def test_profile_overrides():
         "--no-compile",
         "--num-envs",
         "64",
-        "wm.wm_batch_size=7",
+        "mbrl.dynamics_batch_size=7",
         "env.reset_fail_share=0.2",
     )
-    assert (cfg.env.num_envs, cfg.wm.imagine_batch, cfg.wm.wm_batch_size) == (64, 24, 7)
-    assert cfg.wm.horizon == 20 and cfg.wm.bf16 and not cfg.wm.compile
+    mbrl = cfg.mbrl
+    assert (cfg.env.num_envs, mbrl.imagine_batch, mbrl.dynamics_batch_size) == (
+        64,
+        24,
+        7,
+    )
+    assert mbrl.horizon == 20 and mbrl.bf16 and not mbrl.compile
     assert args.reset_fail_share == 0.2
 
 
@@ -67,23 +72,28 @@ def test_profile_compatible_with_policy_and_interface(policy, interface):
         "--hardware", "m6-24gb", "--policy", policy, "--interface", interface
     )
     if policy == "svg":
-        assert not cfg.wm.actor_residual and not cfg.wm.overlap_env_step
+        assert not cfg.mbrl.actor_residual and not cfg.mbrl.overlap_env_step
     elif interface == "fsq":
-        assert not cfg.wm.actor_residual and not cfg.wm.goal_table
+        assert not cfg.mbrl.actor_residual and not cfg.mbrl.goal_table
     else:
-        assert (cfg.wm.dynamics_model, cfg.wm.wm_opt, cfg.wm.wm_structured) == (
-            "diffsr",
-            "adam",
-            False,
-        )
+        mbrl = cfg.mbrl
+        assert (
+            mbrl.dynamics_model,
+            mbrl.dynamics_opt,
+            mbrl.dynamics_structured,
+        ) == ("diffsr", "adam", False)
 
 
 def test_checkpoint_preserves_sizes():
-    saved = dict(wm_batch_size=23, imagine_batch=19, horizon=5)
+    saved = dict(dynamics_batch_size=23, imagine_batch=19, horizon=5)
     cfg, _ = config(
-        "--checkpoint", "saved.pt", "--hardware", "auto", weights={"wm_config": saved}
+        "--checkpoint",
+        "saved.pt",
+        "--hardware",
+        "auto",
+        weights={"dynamics_config": saved},
     )
-    assert all(getattr(cfg.wm, k) == v for k, v in saved.items())
+    assert all(getattr(cfg.mbrl, k) == v for k, v in saved.items())
 
 
 def test_mac_profile_forwarding(capsys):
@@ -104,12 +114,13 @@ def test_mac_profile_forwarding(capsys):
 
 def test_auto_uses_overridden_device_and_explicit_env_sizes():
     cfg, args = config("--hardware", "auto", "env.device=cpu")
-    assert cfg.device == "cpu" and cfg.env.num_envs == 128 and not cfg.wm.compile
+    assert cfg.device == "cpu" and cfg.env.num_envs == 128 and not cfg.mbrl.compile
     cfg, args = config(
         "--hardware", "m6-24gb", "env.num_envs=4", "--contact-refresh-substeps", "1"
     )
     assert cfg.env.num_envs == 4 and args.contact_refresh_substeps == 1
-    assert (cfg.wm.wm_batch_size, cfg.wm.imagine_batch, args.reset_fail_share) == (
+    mbrl = cfg.mbrl
+    assert (mbrl.dynamics_batch_size, mbrl.imagine_batch, args.reset_fail_share) == (
         512,
         768,
         0.4,

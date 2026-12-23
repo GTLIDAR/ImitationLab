@@ -28,7 +28,9 @@ def summarize(paths: list[Path]) -> dict:
             raise ValueError(f"Duplicate benchmark case: {key}")
         if raw["status"] == "completed":
             counts = (raw.get("checkpoint_validation") or {}).get("optimizer_steps", {})
-            required = {"ppo"} if raw["policy"] == "ppo" else {"wm", "actor", "critic"}
+            required = (
+                {"ppo"} if raw["policy"] == "ppo" else {"dynamics", "actor", "critic"}
+            )
             if not required.issubset(counts) or any(
                 not math.isfinite(float(counts[name])) or float(counts[name]) <= 0
                 for name in required

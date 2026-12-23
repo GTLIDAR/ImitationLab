@@ -16,15 +16,15 @@ run a learner, use the [training guide](../../docs/training.md).
 | [common/](common) | Configuration, collection, network utilities, and value targets |
 
 GAE is generalized advantage estimation. The `supermimic`, `svg`, and `diffsr`
-learners are the world-model learners.
+learners are the model-based learners.
 
 ## Shared components
 
 - [The training runtime](../runners/algorithm_runtime.py) handles collection,
   metrics, checkpointing, and time budgets.
-- The world-model learners share
-  [model fitting and replay](common/world_model).
-- The [task protocol](common/world_model/task.py) lets the task supply the
+- The model-based learners share
+  [model fitting and replay](common/model_based).
+- The [task protocol](common/model_based/task.py) lets the task supply the
   same observation, action, reward, and reset definitions to simulated and
   imagined trajectories.
 

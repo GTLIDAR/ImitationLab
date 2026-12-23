@@ -26,7 +26,7 @@ def test_a_run_without_a_recorded_interface_infers_spectral(tmp_path) -> None:
     spec = {
         "argv": [
             "--algo",
-            "WMBPTT",
+            "MBRL",
             f"env.skill_encoder_path={tmp_path / 'encoder.pt'}",
             "env.skill_encoder_mode=deterministic",
         ]

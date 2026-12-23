@@ -7,20 +7,20 @@ from typing import Any, Callable
 
 import torch
 
-from imitationlab.algorithms.common.world_model.learner import deployed_policy
+from imitationlab.algorithms.common.model_based.learner import deployed_policy
 from imitationlab.envs.steel_metal.g1 import SteelG1Env
-from imitationlab.evaluation.world_model.g1_eval_probe import EvalProbe, sweep_frames
+from imitationlab.evaluation.dynamics.g1_eval_probe import EvalProbe, sweep_frames
 
 
 class SteelEvalProbe(EvalProbe):
-    def __init__(self, env, wm, run_dir):
+    def __init__(self, env, mbrl, run_dir):
         if env.g1_skill is not None:
             raise ValueError("Steel evaluation probes require the explicit interface.")
-        if wm.eprobe_async or wm.eprobe_graph:
+        if mbrl.eprobe_async or mbrl.eprobe_graph:
             raise ValueError(
                 "Steel evaluation probes require eprobe_async=0 and eprobe_graph=False."
             )
-        super().__init__(env, wm, run_dir, launch=False)
+        super().__init__(env, mbrl, run_dir, launch=False)
         self.library = env.g1_library
         self.device = env.device
         self.contact_refresh_substeps = env.contact_refresh_substeps

@@ -69,8 +69,8 @@ def test_legacy_checkpoint_recovers_architecture_and_evaluation_data(tmp_path, c
     model.parent.mkdir()
     torch.save({"policy_state_dict": {}}, model)
     (tmp_path / "command.txt").write_text(
-        "python -m imitationlab.runners.train --task imitation-g1-v1 --algo WMBPTT --seed 17 "
-        "--max-iterations 1 agent.wm.dynamics_model=diffsr agent.wm.actor_hidden=[64,64,64] "
+        "python -m imitationlab.runners.train --task imitation-g1-v1 --algo MBRL --seed 17 "
+        "--max-iterations 1 agent.mbrl.dynamics_model=diffsr agent.mbrl.actor_hidden=[64,64,64] "
         "env.data.reference_arrays_dir=/old/bank agent.logger.log_dir=/old/run"
     )
     manifest = tmp_path / "eval motions.json"
@@ -89,10 +89,10 @@ def test_legacy_checkpoint_recovers_architecture_and_evaluation_data(tmp_path, c
         == 0
     )
     args = shlex.split(capsys.readouterr().out)
-    assert args[args.index("--algo") + 1] == "WMBPTT"
+    assert args[args.index("--algo") + 1] == "MBRL"
     assert args[args.index("--seed") + 1] == "17"
-    assert "agent.wm.actor_hidden=[64,64,64]" in args
-    assert "agent.wm.dynamics_model=diffsr" in args
+    assert "agent.mbrl.actor_hidden=[64,64,64]" in args
+    assert "agent.mbrl.dynamics_model=diffsr" in args
     assert not any("/old/" in arg for arg in args)
     assert "--max-iterations" not in args
     assert f"env.data.manifest={json.dumps(str(manifest))}" in args
@@ -107,8 +107,8 @@ def test_resume_recovers_original_learner_and_respects_new_budget(tmp_path, caps
                     "--task",
                     "imitation-g1-v1",
                     "--algo",
-                    "WMBPTT",
-                    "agent.wm.actor_source=real",
+                    "MBRL",
+                    "agent.mbrl.actor_source=real",
                     "--max-iterations",
                     "1",
                 ]
@@ -123,7 +123,7 @@ def test_resume_recovers_original_learner_and_respects_new_budget(tmp_path, caps
         == 0
     )
     args = shlex.split(capsys.readouterr().out)
-    assert "agent.wm.actor_source=real" in args
+    assert "agent.mbrl.actor_source=real" in args
     assert args[-2:] == ["--max-iterations", "10"]
 
 
@@ -173,11 +173,11 @@ def test_platform_selects_fresh_training_backend(
             "--hardware",
             "off",
             "--dry-run",
-            "agent.wm.horizon=12",
+            "agent.mbrl.horizon=12",
         ]
     )
     command = shlex.split(capsys.readouterr().out)
     assert (
         "imitationlab.runners." + backend in command
-        and "agent.wm.horizon=12" in command
+        and "agent.mbrl.horizon=12" in command
     )

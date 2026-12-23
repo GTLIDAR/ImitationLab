@@ -1,4 +1,4 @@
-"""MLX world-model and explicit imagined-rollout math for imitation-g1-v1."""
+"""MLX dynamics and explicit imagined-rollout math for imitation-g1-v1."""
 
 from __future__ import annotations
 
@@ -190,8 +190,8 @@ def _with_drift(values, gp, gth, gq, sign):
     )
 
 
-class G1WorldModelMath:
-    """What the MLX world-model update needs from the G1 task (``wm.wm_structured``)."""
+class G1DynamicsMath:
+    """What the MLX dynamics update needs from the G1 task (``mbrl.dynamics_structured``)."""
 
     state_dim, action_dim, context_dim, output_dim = 71, 29, 33, 70
 
@@ -203,13 +203,13 @@ class G1WorldModelMath:
         self._perm, self._sign = mx.array(perm), mx.array(sign)
         self._vector = mx.array([1.0, -1.0, 1.0])
         self._quat = mx.array([1.0, -1.0, 1.0, -1.0])
-        self.input_dim = self.wm_input(
+        self.input_dim = self.dynamics_input(
             mx.zeros((1, 71)) + mx.array([0.0] * 3 + [1.0] + [0.0] * 67),
             mx.zeros((1, 29)),
             mx.zeros((1, 33)),
         ).shape[-1]
 
-    def wm_input(self, state, action, context):
+    def dynamics_input(self, state, action, context):
         return mx.concatenate(
             (invariant_features(state), action, normalize_context(context)), axis=-1
         )
@@ -294,7 +294,7 @@ def _rows(parts, index):
     return result
 
 
-class G1MLXTask(G1WorldModelMath):
+class G1MLXTask(G1DynamicsMath):
     """Explicit G1 task with immutable, shared bank views. Rebind before compiling when storage changes."""
 
     @classmethod

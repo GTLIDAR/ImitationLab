@@ -4,7 +4,7 @@ import dataclasses
 from copy import deepcopy
 
 import torch
-from imitationlab.algorithms.supermimic import WMBPTTTrainerConfig
+from imitationlab.algorithms.supermimic import ModelBasedTrainerConfig
 from imitationlab.runners.registry import DEFAULT_TASK as TASK
 
 from .profiles import MAC_PROFILES, resolve_mac_profile
@@ -19,8 +19,8 @@ def apply_overrides(parser, cfg, args, overrides):
     for entry in overrides:
         path, sep, raw = entry.partition("=")
         keys = path.split(".")
-        if not sep or keys[0] not in ("env", "agent", "wm") or len(keys) < 2:
-            parser.error(f"Expected agent.*, wm.* or env.* key=value, got {entry!r}")
+        if not sep or keys[0] not in ("env", "agent", "mbrl") or len(keys) < 2:
+            parser.error(f"Expected agent.*, mbrl.* or env.* key=value, got {entry!r}")
         if keys[0] == "agent":
             keys = keys[1:]
         target = cfg
@@ -47,8 +47,8 @@ def apply_overrides(parser, cfg, args, overrides):
         except (ValueError, TypeError, OmegaConfBaseException) as exc:
             parser.error(f"{path}: {exc}")
         setattr(target, key, value)
-        if keys == ["wm", "compile"]:
-            cfg.wm.compile_eager = cfg.wm.elementwise_3x3 = value
+        if keys == ["mbrl", "compile"]:
+            cfg.mbrl.compile_eager = cfg.mbrl.elementwise_3x3 = value
         if keys == ["env", "device"]:
             cfg.device = value
         elif keys == ["device"]:
@@ -56,7 +56,7 @@ def apply_overrides(parser, cfg, args, overrides):
 
 
 def build_config(args, rows, weights, profile=None):
-    cfg = WMBPTTTrainerConfig()
+    cfg = ModelBasedTrainerConfig()
     cfg.device, cfg.seed = args.device, args.seed
     cfg.env.env_name = TASK
     cfg.env.library, cfg.env.device, cfg.env.num_envs = (
@@ -71,59 +71,63 @@ def build_config(args, rows, weights, profile=None):
     cfg.trainer.checkpoint_seconds = args.checkpoint_seconds
     cfg.collector.total_frames = args.frames
     cfg.save_interval = 0
-    wm = cfg.wm
-    wm.task_model = "imitationlab.envs.isaaclab.task_model.g1_task:G1TrackingTask"
-    wm.actor_hidden = [256, 256, 128]
-    wm.wm_hidden = [512, 512, 512]
-    wm.critic_hidden = [256, 128]
-    wm.wm_window = 4
-    wm.wm_batches_per_iter = 3
-    wm.env_steps_per_iter = 2
-    wm.min_replay_steps = 64
-    wm.wm_warmup_iters = 0
-    wm.wm_lr = wm.actor_lr = wm.critic_lr = 0.0004
-    wm.wm_structured = True
-    wm.actor_residual = True
-    wm.wm_mirror = 0.5
-    wm.bf16 = False
-    wm.action_clip = 20
-    wm.gamma = 0.97
-    wm.actor_ema = 0.995
-    wm.reference_window = args.policy != "svg"
-    wm.actor_opt = wm.wm_opt = "muon"
-    wm.actor_lr_mult = 4.0
-    wm.actor_lr_decay_return = 0.75
-    wm.actor_lr_decay_len = 300
-    wm.actor_lr_decay_by = 1400
-    wm.contact_reward = 0.25
-    wm.ref_contact_fix = True
+    mbrl = cfg.mbrl
+    mbrl.task_model = "imitationlab.envs.isaaclab.task_model.g1_task:G1TrackingTask"
+    mbrl.actor_hidden = [256, 256, 128]
+    mbrl.dynamics_hidden = [512, 512, 512]
+    mbrl.critic_hidden = [256, 128]
+    mbrl.dynamics_window = 4
+    mbrl.dynamics_batches_per_iter = 3
+    mbrl.env_steps_per_iter = 2
+    mbrl.min_replay_steps = 64
+    mbrl.dynamics_warmup_iters = 0
+    mbrl.dynamics_lr = mbrl.actor_lr = mbrl.critic_lr = 0.0004
+    mbrl.dynamics_structured = True
+    mbrl.actor_residual = True
+    mbrl.dynamics_mirror = 0.5
+    mbrl.bf16 = False
+    mbrl.action_clip = 20
+    mbrl.gamma = 0.97
+    mbrl.actor_ema = 0.995
+    mbrl.reference_window = args.policy != "svg"
+    mbrl.actor_opt = mbrl.dynamics_opt = "muon"
+    mbrl.actor_lr_mult = 4.0
+    mbrl.actor_lr_decay_return = 0.75
+    mbrl.actor_lr_decay_len = 300
+    mbrl.actor_lr_decay_by = 1400
+    mbrl.contact_reward = 0.25
+    mbrl.ref_contact_fix = True
     # Cache only banks whose two float32 tables fit in 2 GiB together.
-    wm.goal_table = wm.reference_body_table = rows * (730 + 14 * 18) * 4 <= 2**31
-    wm.log_interval_iters = 10
-    wm.wm_batch_size = wm.imagine_batch = 256
-    wm.horizon = 16
+    mbrl.goal_table = mbrl.reference_body_table = rows * (730 + 14 * 18) * 4 <= 2**31
+    mbrl.log_interval_iters = 10
+    mbrl.dynamics_batch_size = mbrl.imagine_batch = 256
+    mbrl.horizon = 16
     if profile is not None and not args.checkpoint:
-        for name, value in profile.wm.items():
-            setattr(wm, name, deepcopy(value))
-        wm.compile_eager = wm.elementwise_3x3 = wm.compile
+        for name, value in profile.mbrl.items():
+            setattr(mbrl, name, deepcopy(value))
+        mbrl.compile_eager = mbrl.elementwise_3x3 = mbrl.compile
     if args.interface != "explicit":
-        wm.goal = "z"
-        wm.goal_table = wm.actor_residual = False
-        wm.task_model = (
+        mbrl.goal = "z"
+        mbrl.goal_table = mbrl.actor_residual = False
+        mbrl.task_model = (
             "imitationlab.envs.isaaclab.task_model.g1_task:G1LatentTrackingTask"
         )
     if args.policy == "diffsr":
-        wm.dynamics_model, wm.wm_opt, wm.wm_structured = "diffsr", "adam", False
+        mbrl.dynamics_model, mbrl.dynamics_opt, mbrl.dynamics_structured = (
+            "diffsr",
+            "adam",
+            False,
+        )
     if args.policy == "svg":
-        wm.overlap_env_step = False
-        wm.actor_source = "real"
-        wm.actor_residual = False
+        mbrl.overlap_env_step = False
+        mbrl.actor_source = "real"
+        mbrl.actor_residual = False
     if args.device == "mps" and not args.checkpoint:
-        wm.ac_update_backend = "mlx"
-        wm.fused_adam = True
-        wm.wm_update_backend = "mlx"
+        mbrl.ac_update_backend = "mlx"
+        mbrl.fused_adam = True
+        mbrl.dynamics_update_backend = "mlx"
     if args.init_from:
-        saved = weights["wm_config"]
+        saved = weights["dynamics_config"]
         for name in (
             "actor_arch",
             "actor_hidden",
@@ -131,57 +135,57 @@ def build_config(args, rows, weights, profile=None):
             "actor_latent_dim",
             "actor_residual",
         ):
-            setattr(wm, name, saved[name])
+            setattr(mbrl, name, saved[name])
         if "dynamics_state_dict" in weights:
-            for name in ("wm_hidden", "dynamics_model", "wm_structured"):
-                setattr(wm, name, saved[name])
+            for name in ("dynamics_hidden", "dynamics_model", "dynamics_structured"):
+                setattr(mbrl, name, saved[name])
         else:
             # A policy-only milestone needs a fitted model before its first actor gradient.
-            wm.wm_warmup_iters = 64
+            mbrl.dynamics_warmup_iters = 64
         if "critic_state_dict" in weights:
-            wm.critic_hidden = saved["critic_hidden"]
-            wm.critic_activation = saved["critic_activation"]
-        wm.actor_lr = 1e-5 if "dynamics_state_dict" in weights else 5e-5
-        wm.wm_lr = wm.critic_lr = 1e-4
-        wm.actor_opt = wm.wm_opt = "adam"
-        wm.actor_lr_mult = 1.0
-        wm.actor_lr_decay_return = wm.actor_lr_decay_by = None
-        wm.actor_lr_decay_len = 0
+            mbrl.critic_hidden = saved["critic_hidden"]
+            mbrl.critic_activation = saved["critic_activation"]
+        mbrl.actor_lr = 1e-5 if "dynamics_state_dict" in weights else 5e-5
+        mbrl.dynamics_lr = mbrl.critic_lr = 1e-4
+        mbrl.actor_opt = mbrl.dynamics_opt = "adam"
+        mbrl.actor_lr_mult = 1.0
+        mbrl.actor_lr_decay_return = mbrl.actor_lr_decay_by = None
+        mbrl.actor_lr_decay_len = 0
     elif args.checkpoint:
-        for name, value in weights["wm_config"].items():
-            if hasattr(wm, name):
-                setattr(wm, name, value)
+        for name, value in weights["dynamics_config"].items():
+            if hasattr(mbrl, name):
+                setattr(mbrl, name, value)
     if args.batch_size is not None:
-        wm.wm_batch_size = wm.imagine_batch = args.batch_size
-    if args.wm_batch_size is not None:
-        wm.wm_batch_size = args.wm_batch_size
+        mbrl.dynamics_batch_size = mbrl.imagine_batch = args.batch_size
+    if args.dynamics_batch_size is not None:
+        mbrl.dynamics_batch_size = args.dynamics_batch_size
     if args.imagine_batch is not None:
-        wm.imagine_batch = args.imagine_batch
+        mbrl.imagine_batch = args.imagine_batch
     if args.horizon is not None:
-        wm.horizon = args.horizon
+        mbrl.horizon = args.horizon
     if args.critic_epochs is not None:
-        wm.critic_epochs = args.critic_epochs
-    if args.wm_batches_per_iter is not None:
-        wm.wm_batches_per_iter = args.wm_batches_per_iter
+        mbrl.critic_epochs = args.critic_epochs
+    if args.dynamics_batches_per_iter is not None:
+        mbrl.dynamics_batches_per_iter = args.dynamics_batches_per_iter
     if args.env_steps_per_iter is not None:
-        wm.env_steps_per_iter = args.env_steps_per_iter
+        mbrl.env_steps_per_iter = args.env_steps_per_iter
     if args.fused_adam is not None:
-        wm.fused_adam = args.fused_adam
+        mbrl.fused_adam = args.fused_adam
     if args.actor_critic_backend is not None:
-        wm.ac_update_backend = args.actor_critic_backend
-    if args.world_model_backend is not None:
-        wm.wm_update_backend = args.world_model_backend
+        mbrl.ac_update_backend = args.actor_critic_backend
+    if args.dynamics_backend is not None:
+        mbrl.dynamics_update_backend = args.dynamics_backend
     if args.compile is not None:
-        wm.compile = wm.compile_eager = wm.elementwise_3x3 = args.compile
+        mbrl.compile = mbrl.compile_eager = mbrl.elementwise_3x3 = args.compile
     if args.overlap_env_step is not None:
-        wm.overlap_env_step = args.overlap_env_step
+        mbrl.overlap_env_step = args.overlap_env_step
     return cfg
 
 
 def split_overrides(argv):
     options, overrides = [], []
     for token in argv:
-        if token.startswith(("wm.", "agent.", "env.")) and "=" in token:
+        if token.startswith(("mbrl.", "agent.", "env.")) and "=" in token:
             overrides.append(token)
         else:
             options.append(token)

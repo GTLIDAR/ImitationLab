@@ -9,7 +9,7 @@ class MacProfile:
     num_envs: int
     reset_fail_share: float
     contact_refresh_substeps: int
-    wm: dict[str, Any]
+    mbrl: dict[str, Any]
 
 
 MAC_PROFILES = {
@@ -18,14 +18,14 @@ MAC_PROFILES = {
         0.3,
         2,
         dict(
-            wm_batch_size=256,
+            dynamics_batch_size=256,
             imagine_batch=256,
             horizon=16,
-            wm_hidden=[512] * 3,
+            dynamics_hidden=[512] * 3,
             actor_hidden=[256, 256, 128],
             critic_hidden=[256, 128],
-            wm_window=4,
-            wm_batches_per_iter=3,
+            dynamics_window=4,
+            dynamics_batches_per_iter=3,
             critic_epochs=1,
             env_steps_per_iter=2.0,
             bf16=False,
@@ -38,23 +38,23 @@ MAC_PROFILES = {
         0.4,
         2,
         dict(
-            wm_batch_size=512,
+            dynamics_batch_size=512,
             imagine_batch=768,
             horizon=20,
             critic_epochs=5,
-            wm_batches_per_iter=4,
+            dynamics_batches_per_iter=4,
             env_steps_per_iter=1.5,
             compile=True,
             overlap_env_step=True,
             bf16=True,
             actor_residual=True,
             fit_terminal_transitions=True,
-            wm_window=8,
+            dynamics_window=8,
             log_interval_iters=50,
-            wm_lr=0.0008,
+            dynamics_lr=0.0008,
             lr_cosine_iters=2400,
             lr_final_ratio=0.2,
-            wm_hidden=[768] * 3,
+            dynamics_hidden=[768] * 3,
             actor_hidden=[768, 512, 256],
             critic_hidden=[256, 128],
             actor_lr_mult=3.0,

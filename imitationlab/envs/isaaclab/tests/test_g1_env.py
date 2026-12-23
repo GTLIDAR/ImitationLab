@@ -34,20 +34,20 @@ def _readout_cfg() -> ImitationG1EnvCfg:
 
 
 @pytest.mark.parametrize("encoder", ["", "encoder.pt"])
-def test_public_g1_task_binds_wmbptt_to_the_configured_interface(encoder):
-    from imitationlab.envs.isaaclab.tasks.manager_based.imitation.config.g1.agents.wmbptt_cfg import (
+def test_public_g1_task_binds_mbrl_to_the_configured_interface(encoder):
+    from imitationlab.envs.isaaclab.tasks.manager_based.imitation.config.g1.agents.mbrl_cfg import (
         EXPLICIT_TASK,
         LATENT_TASK,
-        G1WMBPTTConfig,
+        G1MBRLConfig,
     )
 
     spec = gym.spec("imitation-g1-v1")
     assert spec.kwargs["env_cfg_entry_point"].endswith(":ImitationG1EnvCfg")
     cfg = ImitationG1EnvCfg(skill_encoder_path=encoder)
-    agent = G1WMBPTTConfig()
+    agent = G1MBRLConfig()
     agent.bind_env_config(cfg)
     expected = (LATENT_TASK, "z") if encoder else (EXPLICIT_TASK, "explicit")
-    assert (agent.wm.task_model, agent.wm.goal) == expected
+    assert (agent.mbrl.task_model, agent.mbrl.goal) == expected
 
 
 def test_robot_and_physics_are_the_replica_contract():
@@ -133,31 +133,31 @@ def test_the_task_reads_the_next_reference_prefetch_setting():
     assert cfg.data.resolved_reference_prefetch_mode() == "next"
 
 
-def _wm_only_env() -> G1TrackingEnv:
+def _state_only_env() -> G1TrackingEnv:
     env = G1TrackingEnv.__new__(G1TrackingEnv)
-    env.cfg = SimpleNamespace(wm_only_observations=True)
+    env.cfg = SimpleNamespace(state_only_observations=True)
     return env
 
 
-def test_wm_only_observations_defaults_off():
-    assert ImitationG1EnvCfg().wm_only_observations is False
-    assert _readout_cfg().wm_only_observations is False
+def test_state_only_observations_defaults_off():
+    assert ImitationG1EnvCfg().state_only_observations is False
+    assert _readout_cfg().state_only_observations is False
 
 
-def test_qualification_tools_refuse_wm_only_observations():
-    from imitationlab.evaluation.world_model.g1_env_validation import (
+def test_qualification_tools_refuse_state_only_observations():
+    from imitationlab.evaluation.dynamics.g1_env_validation import (
         qualify_g1_environment,
     )
 
-    with pytest.raises(ValueError, match="wm_only_observations"):
-        qualify_g1_environment(_wm_only_env())
+    with pytest.raises(ValueError, match="state_only_observations"):
+        qualify_g1_environment(_state_only_env())
 
 
 def test_torchrl_wrapper_refuses_a_step_without_the_policy_groups():
     from imitationlab.envs.isaaclab.envs.torchrl_adapter import IsaacLabWrapper
 
-    wrapper = SimpleNamespace(_base_isaac_env=_wm_only_env)
-    with pytest.raises(ValueError, match="WMBPTT-only"):
+    wrapper = SimpleNamespace(_base_isaac_env=_state_only_env)
+    with pytest.raises(ValueError, match="MBRL-only"):
         IsaacLabWrapper._step(wrapper, None)
 
 
@@ -243,15 +243,15 @@ def test_the_newton_selector_keeps_the_replica_solver_and_rejects_drift():
 
 
 def test_the_agent_uses_the_replica_action_clip_and_persistent_proprio_history():
-    from imitationlab.envs.isaaclab.tasks.manager_based.imitation.config.g1.agents.wmbptt_cfg import (
-        G1WMBPTTConfig,
+    from imitationlab.envs.isaaclab.tasks.manager_based.imitation.config.g1.agents.mbrl_cfg import (
+        G1MBRLConfig,
     )
 
-    cfg = G1WMBPTTConfig()
-    assert cfg.wm.action_clip == 20.0
-    assert cfg.wm.goal == "explicit"
-    assert cfg.policy.input_keys[-1] == ("wm", "proprio_history")
-    assert cfg.wm.task_model.endswith(":G1TrackingTask")
+    cfg = G1MBRLConfig()
+    assert cfg.mbrl.action_clip == 20.0
+    assert cfg.mbrl.goal == "explicit"
+    assert cfg.policy.input_keys[-1] == ("state", "proprio_history")
+    assert cfg.mbrl.task_model.endswith(":G1TrackingTask")
 
 
 def test_ppo_reads_the_flat_feature_groups():
@@ -273,8 +273,8 @@ def test_a_frozen_encoder_selects_the_latent_rollout_task(monkeypatch):
     from imitationlab.envs.isaaclab.tasks.manager_based.imitation.config.g1.agents.ppo_cfg import (
         G1PPOConfig,
     )
-    from imitationlab.envs.isaaclab.tasks.manager_based.imitation.config.g1.agents.wmbptt_cfg import (
-        G1WMBPTTConfig,
+    from imitationlab.envs.isaaclab.tasks.manager_based.imitation.config.g1.agents.mbrl_cfg import (
+        G1MBRLConfig,
     )
 
     # The encoder file is read only to pin its hash; the switch is the path.
@@ -284,11 +284,12 @@ def test_a_frozen_encoder_selects_the_latent_rollout_task(monkeypatch):
     assert cfg.data.resolved_reference_prefetch_mode() == "next"
     assert cfg.sim.physics.num_substeps == 4
     ppo = G1PPOConfig()
-    wm = G1WMBPTTConfig()
-    wm.bind_env_config(cfg)
+    agent = G1MBRLConfig()
+    agent.bind_env_config(cfg)
     assert ppo.policy.input_keys == [("policy", "features")]
     assert ppo.value_function.input_keys == [("critic", "features")]
-    assert wm.wm.goal == "z" and wm.wm.task_model.endswith(":G1LatentTrackingTask")
+    assert agent.mbrl.goal == "z"
+    assert agent.mbrl.task_model.endswith(":G1LatentTrackingTask")
 
 
 def test_the_readout_settings_leave_training_alone():
