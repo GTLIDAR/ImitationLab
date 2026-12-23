@@ -24,5 +24,9 @@ class G1ActionsCfg:
         joint_names=G1_29DOF_ISAACLAB_JOINT_NAMES,
         preserve_order=True,
         scale=UNITREE_G1_29DOF_MIMIC_ACTION_SCALE,
-        use_default_offset=True,
+        # Both G1 reset paths write q_default + the sampled joint offset.
+        # Allocate per-world storage and avoid a second reset of the offset
+        # via dynamic boolean indexing inside the Isaac Lab 3.1 graph.
+        offset={".*": 0.0},
+        use_default_offset=False,
     )

@@ -172,3 +172,11 @@ def test_history_rings_shift_in_place_to_the_eager_values():
     for key in rings:
         assert getattr(masked, key) is before[key]
         assert torch.equal(getattr(masked, key), getattr(eager, key))
+
+
+def test_graph_reset_leaves_joint_offsets_to_the_g1_controller():
+    # Isaac Lab 3.1 restores the default offsets via a boolean gather.
+    # The G1 controller updates those rows itself with fixed-shape writes.
+    cfg = _graph_cfg().actions.joint_pos
+    assert not cfg.use_default_offset
+    assert cfg.offset == {".*": 0.0}
