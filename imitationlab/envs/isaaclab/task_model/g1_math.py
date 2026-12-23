@@ -11,8 +11,8 @@ again within each clip by central differences (one-sided at its endpoints),
 as in the replica. Body velocities are FK link-origin twists, never COM
 velocities. By default only the 71-D physical states are resident; body FK is
 evaluated on gathered rows, avoiding a second full BONES body-state bank. A run
-on a small bank can ask for tables of goals and body states (``wm.goal_table``,
-``wm.reference_body_table``), which hold the same numbers.
+on a small bank can ask for tables of goals and body states (``mbrl.goal_table``,
+``mbrl.reference_body_table``), which hold the same numbers.
 
 ``G1MDP(reward_kernel_scale=k)`` multiplies the six tracking-kernel widths by
 ``k``, as NDM Gym's ``--reward_std_scale`` does (``training_reward_cfg`` in
@@ -25,11 +25,11 @@ the same heading offset as the re-anchored pose targets before the two velocity
 terms compare them, as upstream SuperMimic ``5fb9229`` does. Off by default.
 
 ``drift_weight``, ``semi_implicit_drift``, ``structured_targets`` and
-``structured_integrate`` (``wm.wm_structured``) port the drift, ``targets`` and
+``structured_integrate`` (``mbrl.dynamics_structured``) port the drift, ``targets`` and
 ``integrate`` of NDM Gym's ``SemiImplicitIncrementWorldModel``
 (``ndm_gym/worldmodels/semi_implicit.py`` at ``05ea9f3``, itself from BlinkMimic
 ``d264658``; same MIT notices) to this module's 71-D state and WXYZ quaternions.
-``mirror_joint_map`` and ``G1Mirror`` (``wm.wm_mirror``) port ``Mirror`` of
+``mirror_joint_map`` and ``G1Mirror`` (``mbrl.dynamics_mirror``) port ``Mirror`` of
 ``ndm_gym/algos/blinkmimic.py`` (same notices), by joint name. ``G1MDP.reward``'s
 ``contact`` argument adds ``g1_contact``'s term as ``ndm_gym/tasks/tracking.py``'s
 ``reward(..., contact=...)`` does (same notices).
@@ -221,7 +221,7 @@ def state_error(predicted: Tensor, truth: Tensor) -> Tensor:
 
 
 def drift_weight(substeps: int) -> float:
-    """``wm.wm_structured``: the weight c of the new velocity in the position change of one
+    """``mbrl.dynamics_structured``: the weight c of the new velocity in the position change of one
     control step of ``substeps`` semi-implicit substeps whose velocity changes linearly from
     v to v': sum_k k / n^2 = (n + 1) / (2 n), 0.625 for the task's four Newton substeps."""
     if substeps < 1:
@@ -321,7 +321,7 @@ def soft_joint_limits(
 def mirror_joint_map(
     names: tuple[str, ...] = G1_ISAACLAB_JOINT_NAMES,
 ) -> tuple[list[int], list[float]]:
-    """``wm.wm_mirror``: each joint's left-right partner (its index in ``names``) and the
+    """``mbrl.dynamics_mirror``: each joint's left-right partner (its index in ``names``) and the
     sign of its mirrored angle, by name, since this repository's joint order is not
     NDM Gym's. Roll and yaw axes reverse under the reflection, the waist's too (-1);
     pitch, knee and elbow axes do not (+1)."""
@@ -338,7 +338,7 @@ def mirror_joint_map(
 
 
 class G1Mirror:
-    """``wm.wm_mirror``: the reflection M = diag(1, -1, 1) of the world's y axis on the
+    """``mbrl.dynamics_mirror``: the reflection M = diag(1, -1, 1) of the world's y axis on the
     71-D state, the 29 joint coordinates (also the actions, normalized setpoints, when
     the default pose and the action scale are symmetric) and the 33-D context.
 
@@ -604,13 +604,13 @@ class G1ReferenceLibrary:
         size = self.num_rows * row_floats * 4
         if size > REFERENCE_TABLE_LIMIT_BYTES:
             raise ValueError(
-                f"wm.{name}: {self.num_rows} rows need {size / 2**30:.1f} GiB, above "
+                f"mbrl.{name}: {self.num_rows} rows need {size / 2**30:.1f} GiB, above "
                 f"the limit of {REFERENCE_TABLE_LIMIT_BYTES / 2**30:.0f} GiB."
             )
 
     @torch.no_grad()
     def build_goal_table(self, count: int = 10, chunk: int = TABLE_CHUNK) -> None:
-        """``wm.goal_table``: ``goal`` of every row, computed once by the same code,
+        """``mbrl.goal_table``: ``goal`` of every row, computed once by the same code,
         which ``goal`` then reads. Frames past a clip clamp to its last row, whose
         goal they share."""
         if self.goal_table is not None:
@@ -627,7 +627,7 @@ class G1ReferenceLibrary:
 
     @torch.no_grad()
     def build_body_table(self, chunk: int = TABLE_CHUNK) -> None:
-        """``wm.reference_body_table``: the body poses and twists ``gather`` computes by
+        """``mbrl.reference_body_table``: the body poses and twists ``gather`` computes by
         FK, of every row, which ``gather`` then reads."""
         if self.body_table is not None:
             return
@@ -641,7 +641,7 @@ class G1ReferenceLibrary:
             )
         self.body_table = tuple(torch.cat(column) for column in zip(*parts))
 
-    # -- rollout window (``wm.reference_window``) ----------------------------------
+    # -- rollout window (``mbrl.reference_window``) ----------------------------------
     #: While a window is open, ``rank`` arguments are window slots (0..B-1), not bank
     #: ranks, and every read comes from ``win_states``; see ``open_window``.
     win_active: bool = False
@@ -653,7 +653,7 @@ class G1ReferenceLibrary:
     def open_window(self, rank: Tensor, frame: Tensor, length: int) -> Tensor:
         """Gather the rows of ``length`` consecutive frames from ``frame`` of each clip
         ``rank`` (both (B,)) once, and serve every read until ``close_window`` from
-        them: ``wm.reference_window``.
+        them: ``mbrl.reference_window``.
 
         Afterwards a read's ``rank`` is the window slot b (``torch.arange(B)``, which
         this returns) and its ``frame`` is a bank frame of that clip, at or after
@@ -956,7 +956,7 @@ class G1MDP:
         )
 
     def compile_measured_reward(self) -> None:
-        """``wm.compile_eager``: the simulator's reward as one compiled function.
+        """``mbrl.compile_eager``: the simulator's reward as one compiled function.
 
         Only the call with measured ``body_state`` changes: that one runs eagerly
         in collection, at one batch shape. The model's own reward stays as it is,
@@ -982,7 +982,7 @@ class G1MDP:
         ``body_state``; the differentiable model uses FK from physical state.
         ``contact`` (weight, foot body slots, reference contact at the target
         frame (..., feet)) adds the model-only foot-contact term
-        (``wm.contact_reward``, ``g1_contact``) on the same FK body states.
+        (``mbrl.contact_reward``, ``g1_contact``) on the same FK body states.
         """
         if contact is not None and body_state is not None:
             raise ValueError(

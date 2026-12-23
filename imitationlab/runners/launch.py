@@ -27,14 +27,14 @@ from imitationlab.runners.registry import (
 
 POLICIES = {
     "ppo": ("PPO", ()),
-    "supermimic": ("WMBPTT", ("agent.wm.actor_source=imagined",)),
-    "svg": ("WMBPTT", ("agent.wm.actor_source=real",)),
+    "supermimic": ("MBRL", ("agent.mbrl.actor_source=imagined",)),
+    "svg": ("MBRL", ("agent.mbrl.actor_source=real",)),
     "diffsr": (
-        "WMBPTT",
+        "MBRL",
         (
-            "agent.wm.actor_source=imagined",
-            "agent.wm.dynamics_model=diffsr",
-            "agent.wm.wm_opt=adam",
+            "agent.mbrl.actor_source=imagined",
+            "agent.mbrl.dynamics_model=diffsr",
+            "agent.mbrl.dynamics_opt=adam",
         ),
     ),
 }
@@ -59,7 +59,7 @@ def _saved_selection(spec: dict) -> dict:
     overrides = dict(
         item.split("=", 1)
         for item in previous
-        if item.startswith(("env.skill_encoder_", "agent.wm.")) and "=" in item
+        if item.startswith(("env.skill_encoder_", "agent.mbrl.")) and "=" in item
     )
     algo_flags = [
         item.replace("--algorithm", "--algo", 1)
@@ -70,11 +70,11 @@ def _saved_selection(spec: dict) -> dict:
     policy = spec.get("policy")
     if policy is None:
         policy = "ppo"
-        if flag_value(algo_flags, "--algo", "PPO").upper() == "WMBPTT":
+        if flag_value(algo_flags, "--algo", "PPO").upper() == "MBRL":
             policy = "supermimic"
-            if overrides.get("agent.wm.dynamics_model", "").strip("'\"") == "diffsr":
+            if overrides.get("agent.mbrl.dynamics_model", "").strip("'\"") == "diffsr":
                 policy = "diffsr"
-            elif overrides.get("agent.wm.actor_source", "").strip("'\"") == "real":
+            elif overrides.get("agent.mbrl.actor_source", "").strip("'\"") == "real":
                 policy = "svg"
 
     encoder = (spec.get("encoder") or {}).get("path")
@@ -256,10 +256,10 @@ def _launch(
         parser.error("--encoder requires --interface spectral or fsq.")
 
     algorithm, policy_args = POLICIES[args.policy]
-    if algorithm == "WMBPTT":
+    if algorithm == "MBRL":
         policy_args = (
-            "agent.wm.actor_estimator=pathwise",
-            "agent.wm.critic_source=imagined",
+            "agent.mbrl.actor_estimator=pathwise",
+            "agent.mbrl.critic_source=imagined",
             *policy_args,
         )
     defaults = []
@@ -281,10 +281,10 @@ def _launch(
         args.interface == "explicit" and uses_packed_motions(overrides)
     ):
         # Command interfaces and data storage do not change learner defaults.
-        # In particular, latent learners must not fall back to 500 world-model
+        # In particular, latent learners must not fall back to 500 dynamics-only
         # warmup iterations and consume a short run without updating the actor.
-        if algorithm == "WMBPTT":
-            defaults += ["--args-file", str(TRAINING_CONFIGS / "world_model.args")]
+        if algorithm == "MBRL":
+            defaults += ["--args-file", str(TRAINING_CONFIGS / "model_based.args")]
         if args.policy == "supermimic":
             defaults += ["--args-file", str(TRAINING_CONFIGS / "supermimic.args")]
     if args.checkpoint is None and args.task == DEFAULT_TASK and args.policy == "ppo":

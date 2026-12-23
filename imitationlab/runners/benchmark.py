@@ -208,11 +208,11 @@ def finite_checkpoint(path: Path) -> dict:
 
 
 def validate_training_checkpoint(path: Path, policy: str) -> dict:
-    """Require learner updates, not just a fitted world model or finite weights."""
+    """Require learner updates, not just a fitted dynamics model or finite weights."""
     from imitationlab.runners.tuning import validate_checkpoint
 
     validation = validate_checkpoint(path)
-    required = {"ppo"} if policy == "ppo" else {"wm", "actor", "critic"}
+    required = {"ppo"} if policy == "ppo" else {"dynamics", "actor", "critic"}
     missing = required.difference(validation["optimizer_steps"])
     if missing:
         raise ValueError(f"Missing optimizer update evidence: {sorted(missing)}")
@@ -447,7 +447,7 @@ def run(args, rest: list[str]) -> int:
                 checkpoints[int(path.stem.rsplit("_", 1)[1])] = path
         if not checkpoints:
             raise ValueError("No milestone checkpoints were saved.")
-        # A finite world model does not prove that policy learning happened.
+        # A finite dynamics model does not prove that policy learning happened.
         # The final full checkpoint must contain actual optimizer updates,
         # including the actor (a warmup-only run is not a learning curve).
         result["checkpoint_validation"] = validate_training_checkpoint(

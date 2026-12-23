@@ -950,7 +950,7 @@ def g1_critic_latent_kernel(
 
 
 @wp.kernel
-def g1_wm_obs_kernel(
+def g1_state_obs_kernel(
     states: wp.array3d(dtype=wp.float32),
     actions: wp.array3d(dtype=wp.float32),
     proprio: wp.array3d(dtype=wp.float32),
@@ -966,7 +966,7 @@ def g1_wm_obs_kernel(
     push_flag: wp.array2d(dtype=wp.float32),
     proprio_history: wp.array2d(dtype=wp.float32),
 ):
-    """The seven ``wm`` observations; dim (W, 10)."""
+    """The seven ``state`` observations; dim (W, 10)."""
     w, t = wp.tid()
     for i in range(13):
         root_state[w, t * 13 + i] = states[w, t, i]
@@ -1011,9 +1011,9 @@ __all__ = [
     "g1_proprio_and_shift_rings_kernel",
     "g1_reward_and_metrics_kernel",
     "g1_root_link_velocity_kernel",
+    "g1_state_obs_kernel",
     "g1_tracking_failed",
     "g1_tracking_failed_kernel",
-    "g1_wm_obs_kernel",
     "make_chain",
     "make_reference",
     "reference_row",

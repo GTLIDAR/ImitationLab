@@ -4,11 +4,11 @@ from importlib import import_module
 
 _EXPORTS = {
     "SuperMimic": ".learner",
-    "WMBPTT": "imitationlab.algorithms.world_model",
-    "WMBPTTConfig": "imitationlab.algorithms.common.world_model.config",
-    "WMBPTTTrainerConfig": "imitationlab.algorithms.common.world_model.config",
-    "WorldModelTask": "imitationlab.algorithms.common.world_model.task",
-    "load_task": "imitationlab.algorithms.common.world_model.task",
+    "MBRL": "imitationlab.algorithms.model_based",
+    "ModelBasedConfig": "imitationlab.algorithms.common.model_based.config",
+    "ModelBasedTrainerConfig": "imitationlab.algorithms.common.model_based.config",
+    "DynamicsTask": "imitationlab.algorithms.common.model_based.task",
+    "load_task": "imitationlab.algorithms.common.model_based.task",
 }
 
 __all__ = list(_EXPORTS)

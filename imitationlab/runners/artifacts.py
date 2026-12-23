@@ -189,14 +189,14 @@ def describe_run(
 def training_run_spec(args, env_cfg, agent_cfg, fastpaths: dict) -> dict:
     """Record the actual resolved task, data identity and execution mode."""
     spec = json.loads(os.environ.get("IMITATIONLAB_RUN_SPEC", "{}"))
-    wm = getattr(agent_cfg, "wm", None)
+    mbrl = getattr(agent_cfg, "mbrl", None)
     policy = (
         "ppo"
         if args.algorithm == "PPO"
         else "diffsr"
-        if wm.dynamics_model == "diffsr"
+        if mbrl.dynamics_model == "diffsr"
         else "svg"
-        if wm.actor_source == "real"
+        if mbrl.actor_source == "real"
         else "supermimic"
     )
     encoder = getattr(env_cfg, "skill_encoder_path", None)
@@ -232,8 +232,8 @@ def training_run_spec(args, env_cfg, agent_cfg, fastpaths: dict) -> dict:
     if selection := spec.get("hardware_selection"):
         selection["resolved"] = {
             "num_envs": int(env_cfg.scene.num_envs),
-            "wm_batch_size": getattr(wm, "wm_batch_size", None),
-            "imagine_batch": getattr(wm, "imagine_batch", None),
+            "dynamics_batch_size": getattr(mbrl, "dynamics_batch_size", None),
+            "imagine_batch": getattr(mbrl, "imagine_batch", None),
             "library_host_mapped": getattr(env_cfg, "library_host_mapped", None),
             "library_env_window": getattr(env_cfg, "library_env_window", None),
         }

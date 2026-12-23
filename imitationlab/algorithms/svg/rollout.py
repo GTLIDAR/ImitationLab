@@ -6,7 +6,7 @@ import torch
 from torch import Tensor
 
 from imitationlab.algorithms.common.returns import lambda_returns
-from imitationlab.algorithms.common.world_model.task import (
+from imitationlab.algorithms.common.model_based.task import (
     history_proprio,
     task_proprio,
 )
@@ -60,7 +60,7 @@ def real_window_targets(
 
 
 class RealWindowUpdates:
-    """Recorded-window steps and targets for the shared world-model learner."""
+    """Recorded-window steps and targets for the shared model-based learner."""
 
     def _real_reward(
         self,
@@ -81,7 +81,7 @@ class RealWindowUpdates:
         task = self.task
         reward = (
             task.reward_and_termination
-            if self.config.wm.contact_reward > 0
+            if self.config.mbrl.contact_reward > 0
             else task.reward
         )
         return reward(state, action, previous, context, rank, frame)[0]
@@ -104,10 +104,10 @@ class RealWindowUpdates:
         (``prop_noise``, ``goal_noise``) and the recorded action noise ``eta``,
         the model's output plus the recorded residual ``xi``. At the
         collecting policy this is the recorded transition."""
-        t, wm = self.task, self.config.wm
+        t, mbrl = self.task, self.config.mbrl
         obs = t.policy_obs_from_parts(prop + prop_noise, state, rank, frame, goal_noise)
-        action = self.actor(obs, bf16=wm.bf16) + eta
-        prediction = self.dynamics(t.wm_input(state, action, ctx), bf16=wm.bf16)
+        action = self.actor(obs, bf16=mbrl.bf16) + eta
+        prediction = self.dynamics(t.dynamics_input(state, action, ctx), bf16=mbrl.bf16)
         nxt = self._next_state(state, prediction + xi)
         r = self._real_reward(nxt, action, prev_action, ctx, rank, frame)
         new_prop = task_proprio(t, nxt, action, ctx, rank, frame + 1, False)
@@ -118,7 +118,7 @@ class RealWindowUpdates:
         fn = getattr(self, "_compiled_real_step", None)
         if fn is None:
             fn = self._real_step
-            if self.config.wm.compile:
+            if self.config.mbrl.compile:
                 fn = torch.compile(self._real_step, dynamic=False)
             self._compiled_real_step = fn
         return fn
@@ -145,18 +145,18 @@ class RealWindowUpdates:
         Without ``grad`` only the recorded states and their analytic rewards
         are produced (critic data).
         """
-        wm = self.config.wm
+        mbrl = self.config.mbrl
         t = self.task
         rp = self.replay
         assert rp is not None
-        H, h = wm.horizon, t.history
+        H, h = mbrl.horizon, t.history
         hi = rp.steps - 1 - H
-        lo = max(rp.oldest + h - 1, hi - wm.real_window_recent_steps + 1)
+        lo = max(rp.oldest + h - 1, hi - mbrl.real_window_recent_steps + 1)
         if hi < lo:
             msg = f"replay holds {rp.steps} steps; real windows of {H} need more."
             raise RuntimeError(msg)
         if starts is None:
-            tau = rp.uniform_rows(batch, h - 1, H, recent=wm.real_window_recent_steps)
+            tau = rp.uniform_rows(batch, h - 1, H, recent=mbrl.real_window_recent_steps)
             env = torch.randint(0, self._num_envs, (batch,), device=self.device)
         else:
             tau, env = starts
@@ -175,7 +175,8 @@ class RealWindowUpdates:
                 s_next = win["state"][:, 1:].reshape(B * H, S)
                 a_rec = win["action"][:, :H].reshape(B * H, -1)
                 predicted = self.dynamics(
-                    t.wm_input(s_now, a_rec, ctx.repeat_interleave(H, 0)), bf16=wm.bf16
+                    t.dynamics_input(s_now, a_rec, ctx.repeat_interleave(H, 0)),
+                    bf16=mbrl.bf16,
                 )
                 target = (
                     t.structured_targets(s_now, s_next)  # type: ignore[attr-defined]
@@ -269,9 +270,9 @@ class RealWindowUpdates:
                 out["tau"], out["env"] = tau, env
             out["pelvis_dev_mm"] = dev_mm
             out["action_dev0"] = act_dev0
-            gam = wm.gamma ** steps.float()
+            gam = mbrl.gamma ** steps.float()
             objective = (gam[:H] * (inep[:, 1:] * rewards_t + term * env_reward)).sum(1)
-            if wm.critic_bootstrap:
+            if mbrl.critic_bootstrap:
                 values = self._critic_values(out)
                 weights = torch.cat(
                     (gam[:H] * trunc, (gam[H] * inep[:, H]).unsqueeze(1)), 1
@@ -310,11 +311,11 @@ class RealWindowUpdates:
     def _rebar_gradient(self, metrics: dict[str, list]) -> dict[str, Tensor]:
         """Fill the actor's ``.grad`` with mean-path SVG(H) plus the averaged
         score correction (``svg/rebar.py``); returns the rollout."""
-        wm = self.config.wm
+        mbrl = self.config.mbrl
         assert self._rebar is not None
         params = [p for p in self.actor.net.parameters() if p.requires_grad]
         out = self._real_rollout(
-            wm.imagine_batch, grad=True, track_noise=True, zero_noise=True
+            mbrl.imagine_batch, grad=True, track_noise=True, zero_noise=True
         )
         B, H = out["eta"].shape[:2]
         *svg, d_eta = torch.autograd.grad(
@@ -326,7 +327,7 @@ class RealWindowUpdates:
                 for g, p in zip(svg, params)
             ]
         )
-        disc = wm.gamma ** torch.arange(H, device=self.device, dtype=torch.float32)
+        disc = mbrl.gamma ** torch.arange(H, device=self.device, dtype=torch.float32)
         with torch.no_grad():
             slopes = (
                 -d_eta * B / disc.view(1, H, 1)
@@ -342,22 +343,28 @@ class RealWindowUpdates:
                 rec["inep"],
                 rec["term"],
                 rec["trunc"],
-                wm.gamma,
-                wm.gae_lambda,
+                mbrl.gamma,
+                mbrl.gae_lambda,
             )
             # The env clamps: on a clipped row a - mu is not the Gaussian draw.
-            unclipped = ~action.abs().ge(wm.action_clip).any(-1)
+            unclipped = ~action.abs().ge(mbrl.action_clip).any(-1)
             mask = rec["inep"][:, :H] * (1 - rec["trunc"]) * unclipped.float()
             adv = masked_center(targets - values[:, :H], mask)
-            lin = linearized_return(slopes, eta, mask, wm.gamma * wm.gae_lambda)
+            lin = linearized_return(slopes, eta, mask, mbrl.gamma * mbrl.gae_lambda)
             rho = adv - lin
-            if wm.rebar_shuffle:
+            if mbrl.rebar_shuffle:
                 rho = shuffle_rows(rho, mask > 0)
             obs = self._recorded_actor_obs(out["tau"], out["env"], H)
-        mu = self.actor(obs.reshape(B * H, -1), bf16=wm.bf16).reshape(B, H, -1)
+        mu = self.actor(obs.reshape(B * H, -1), bf16=mbrl.bf16).reshape(B, H, -1)
         mu_old = action - eta
         surrogate, clip_frac = clipped_score_surrogate(
-            mu, mu_old, action, rho, disc * mask, wm.action_noise_std, wm.rebar_clip_eps
+            mu,
+            mu_old,
+            action,
+            rho,
+            disc * mask,
+            mbrl.action_noise_std,
+            mbrl.rebar_clip_eps,
         )
         corr = torch.autograd.grad(-surrogate, params, allow_unused=True)
         corr_flat = torch.cat(
@@ -367,7 +374,7 @@ class RealWindowUpdates:
             ]
         )
         applied, scale = self._rebar.update(corr_flat.detach(), svg_flat.detach())
-        total = svg_flat + wm.rebar_weight * applied
+        total = svg_flat + mbrl.rebar_weight * applied
         offset = 0
         for p in params:
             n = p.numel()
@@ -403,7 +410,7 @@ class RealWindowUpdates:
     def _update_critic_real(
         self, out: dict[str, Tensor], metrics: dict[str, list]
     ) -> None:
-        wm = self.config.wm
+        mbrl = self.config.mbrl
         with torch.no_grad():
             states = out["states"].detach()
             B, H1 = states.shape[:2]
@@ -413,7 +420,7 @@ class RealWindowUpdates:
             self.critic.obs_norm.update(
                 cobs.reshape(B, H1, -1)[:, :H].reshape(B * H, -1)[fit]
             )
-            values = self.critic(cobs, bf16=wm.bf16).reshape(B, H1)
+            values = self.critic(cobs, bf16=mbrl.bf16).reshape(B, H1)
             targets = real_window_targets(
                 out["rewards"].detach(),
                 out["env_reward"],
@@ -421,8 +428,8 @@ class RealWindowUpdates:
                 out["inep"],
                 out["term"],
                 out["trunc"],
-                wm.gamma,
-                wm.gae_lambda,
+                mbrl.gamma,
+                mbrl.gae_lambda,
             )
             cobs = cobs.reshape(B, H1, -1)[:, :H].reshape(B * H, -1)[fit]
             targets = targets.reshape(-1)[fit]

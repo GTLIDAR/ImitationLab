@@ -11,6 +11,14 @@ Notable changes to ImitationLab are recorded in this file. The format follows
   Warp terms, CUDA graph capture, multi-clip manifests and packed banks,
   return-weighted resets, friction and torso center-of-mass randomization, and
   the `explicit`, `fsq` and `spectral` interfaces.
+- **Breaking:** the model-based learners use plain model-based RL names, with no
+  aliases for the old ones. The algorithm is `MBRL`, its settings are
+  `agent.mbrl.*` with `dynamics_*` fields, the observation group is `state`, the
+  environment flag is `state_only_observations`, and the Steel Metal flags are
+  `--dynamics-backend`, `--dynamics-batch-size` and
+  `--dynamics-batches-per-iter`. The command space is `model_based`, and the
+  diagnostics live in `imitationlab.evaluation.dynamics`. Checkpoints and saved
+  run settings from earlier versions do not load.
 - `imitationlab pretrain` reads motion data directly and no longer builds an
   environment.
 - The Isaac Lab environment uses [Isaac Lab 3.1.0](https://github.com/isaac-sim/IsaacLab/releases/tag/v3.1.0),

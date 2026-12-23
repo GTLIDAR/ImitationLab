@@ -47,7 +47,7 @@ terms.
   `small` on macOS); execution sizes are chosen from the GPU, host memory and
   motion bank.
 - **Runs natively on Apple silicon.** On an Apple M6 (24 GiB), Steel Metal
-  physics and compiled MLX world-model + actor-critic updates reach 37/40
+  physics and compiled MLX dynamics + actor-critic updates reach 37/40
   (92.5%, 27.5 mm) in 5 minutes and 38/40 (95.0%, 23.4 mm) in 10 minutes from
   scratch on LAFAN1, transferring zero-shot to CPU MuJoCo 3.3.0 at 36/40
   (24.0 mm). See [G1 tracking on Apple M6](docs/benchmarks/steel-metal-g1.md).
@@ -129,7 +129,7 @@ The policy learner and the command interface are independent choices.
 
 | `--policy` | Learner |
 | --- | --- |
-| `supermimic` (default) | BPTT through imagined world-model rollouts |
+| `supermimic` (default) | BPTT through imagined dynamics-model rollouts |
 | `svg` | Pathwise gradients along recorded simulator windows |
 | `diffsr` | BPTT through a DiffSR spectral dynamics model of the low-level state |
 | `ppo` | Clipped policy updates from simulator rollouts |

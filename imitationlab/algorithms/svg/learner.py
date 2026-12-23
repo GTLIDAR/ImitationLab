@@ -14,16 +14,16 @@ from imitationlab.algorithms.svg.rollout import RealWindowUpdates
 class SVG(RealWindowUpdates, SuperMimic):
     """Use inferred action noise and model residuals to replay actor updates."""
 
-    def _build_rebar(self, wm: Any) -> Any:
-        if wm.actor_estimator == "rebar":
-            return CorrectionAverage(wm.rebar_ema_rate, wm.rebar_norm_cap)
+    def _build_rebar(self, mbrl: Any) -> Any:
+        if mbrl.actor_estimator == "rebar":
+            return CorrectionAverage(mbrl.rebar_ema_rate, mbrl.rebar_norm_cap)
         return None
 
     def _actor_rollout(self) -> dict[str, Tensor]:
-        wm = self.config.wm
-        if wm.actor_source != "real":
+        mbrl = self.config.mbrl
+        if mbrl.actor_source != "real":
             return super()._actor_rollout()
-        return self._real_rollout(wm.imagine_batch, grad=True)
+        return self._real_rollout(mbrl.imagine_batch, grad=True)
 
     def _critic_real_rollout(self) -> dict[str, Tensor]:
-        return self._real_rollout(self.config.wm.imagine_batch, grad=False)
+        return self._real_rollout(self.config.mbrl.imagine_batch, grad=False)

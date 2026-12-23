@@ -5,7 +5,7 @@ import os
 import pytest
 import torch
 
-from imitationlab.algorithms.common.world_model.config import WMBPTTConfig
+from imitationlab.algorithms.common.model_based.config import ModelBasedConfig
 from imitationlab.envs.isaaclab.task_model.g1_math import G1ReferenceLibrary
 from imitationlab.envs.steel_metal.g1 import SteelG1Env
 
@@ -30,7 +30,7 @@ def env():
 
 
 def options(cap=0, **kw):
-    return WMBPTTConfig(
+    return ModelBasedConfig(
         eprobe_share=0.25,
         eprobe_start=2,
         eprobe_every=2,
@@ -55,7 +55,7 @@ def test_probe_rejects_unsupported_modes(env):
 @pytest.mark.parametrize("cap", [0, 2])
 def test_sweep_attribution_and_resume(env, cap, monkeypatch):
     class Policy(torch.nn.Module):
-        in_keys = [("wm", "reference_cursor")]
+        in_keys = [("state", "reference_cursor")]
 
         def module(self, cursor):
             action = cursor.new_zeros(len(cursor), 29)
@@ -138,7 +138,7 @@ def test_retired_worlds_cannot_charge_a_later_failure(env, monkeypatch):
         from imitationlab.envs.steel_metal import probe as probe_module
 
         policy = SimpleNamespace(
-            in_keys=[("wm", "reference_cursor")],
+            in_keys=[("state", "reference_cursor")],
             module=lambda cursor: cursor.new_ones(len(cursor), 29),
             load_state_dict=lambda _: None,
         )
@@ -190,7 +190,7 @@ def test_transient_solver_lifetime(env, monkeypatch):
             raise ValueError("bad policy")
         return SimpleNamespace(
             env=args[0],
-            in_keys=[("wm", "reference_cursor")],
+            in_keys=[("state", "reference_cursor")],
             module=lambda cursor: cursor.new_full((len(cursor), 29), torch.nan),
         )
 

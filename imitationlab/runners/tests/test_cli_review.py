@@ -140,7 +140,7 @@ def test_evaluate_does_not_ignore_encoder_identity_when_overriding_data(tmp_path
 
 
 @pytest.mark.parametrize("action", ["train", "evaluate"])
-def test_checkpoint_restores_resolved_seed_and_wmbptt(tmp_path, capsys, action):
+def test_checkpoint_restores_resolved_seed_and_mbrl(tmp_path, capsys, action):
     model = tmp_path / "model.pt"
     torch.save(
         {
@@ -152,7 +152,7 @@ def test_checkpoint_restores_resolved_seed_and_wmbptt(tmp_path, capsys, action):
                     "--task",
                     "imitation-g1-v1",
                     "--algorithm",
-                    "WMBPTT",
+                    "MBRL",
                     "--seed",
                     "-1",
                 ],
@@ -166,7 +166,7 @@ def test_checkpoint_restores_resolved_seed_and_wmbptt(tmp_path, capsys, action):
     seed_indices = [index for index, value in enumerate(argv) if value == "--seed"]
     assert argv[seed_indices[-1] + 1] == "1729"
     if action == "evaluate":
-        assert argv[argv.index("--algo") + 1] == "WMBPTT"
+        assert argv[argv.index("--algo") + 1] == "MBRL"
 
 
 def test_installed_recipes_are_available_without_a_checkout(tmp_path, monkeypatch):
@@ -540,21 +540,21 @@ def test_command_interfaces_share_fast_learner_defaults(
     main(argv)
     resolved = expand_args_files(shlex.split(capsys.readouterr().out), environ={})
     values = dict(
-        item.split("=", 1) for item in resolved if item.startswith("agent.wm.")
+        item.split("=", 1) for item in resolved if item.startswith("agent.mbrl.")
     )
-    assert values["agent.wm.wm_warmup_iters"] == "0"
-    assert values["agent.wm.wm_hidden"] == "[1024,1024,1024]"
-    assert values["agent.wm.actor_lr"] == "0.0004"
-    assert values["agent.wm.actor_source"] == (
+    assert values["agent.mbrl.dynamics_warmup_iters"] == "0"
+    assert values["agent.mbrl.dynamics_hidden"] == "[1024,1024,1024]"
+    assert values["agent.mbrl.actor_lr"] == "0.0004"
+    assert values["agent.mbrl.actor_source"] == (
         "real" if policy == "svg" else "imagined"
     )
     if policy == "supermimic":
-        assert values["agent.wm.update_graphs"] == "true"
+        assert values["agent.mbrl.update_graphs"] == "true"
     if policy == "diffsr":
-        assert values["agent.wm.wm_opt"] == "adam"
-    main([*argv, "agent.wm.wm_warmup_iters=7"])
+        assert values["agent.mbrl.dynamics_opt"] == "adam"
+    main([*argv, "agent.mbrl.dynamics_warmup_iters=7"])
     resolved = expand_args_files(shlex.split(capsys.readouterr().out), environ={})
     values = dict(
-        item.split("=", 1) for item in resolved if item.startswith("agent.wm.")
+        item.split("=", 1) for item in resolved if item.startswith("agent.mbrl.")
     )
-    assert values["agent.wm.wm_warmup_iters"] == "7"
+    assert values["agent.mbrl.dynamics_warmup_iters"] == "7"

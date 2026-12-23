@@ -85,7 +85,7 @@ def test_train_resume_and_evaluate_exported_bundle(
             "2",
             "--batch-size",
             "4",
-            "--wm-batch-size",
+            "--dynamics-batch-size",
             "8",
             "--imagine-batch",
             "6",
@@ -94,21 +94,24 @@ def test_train_resume_and_evaluate_exported_bundle(
             "120",
             "300",
             "600",
-            "wm.wm_batch_size=7",
-            "agent.wm.actor_hidden=[32,32]",
-            "wm.critic_hidden=[32]",
-            "wm.wm_hidden=[32,32]",
-            "wm.min_replay_steps=12",
-            "wm.wm_batches_per_iter=1",
-            "wm.critic_epochs=1",
-            "wm.diffsr_embed_dim=32",
-            "wm.diffsr_feature_dim=8",
+            "mbrl.dynamics_batch_size=7",
+            "agent.mbrl.actor_hidden=[32,32]",
+            "mbrl.critic_hidden=[32]",
+            "mbrl.dynamics_hidden=[32,32]",
+            "mbrl.min_replay_steps=12",
+            "mbrl.dynamics_batches_per_iter=1",
+            "mbrl.critic_epochs=1",
+            "mbrl.diffsr_embed_dim=32",
+            "mbrl.diffsr_feature_dim=8",
             "env.randomize_context=false",
             "env.reset_fail_share=0.42",
         ]
     )
     recipe = json.loads(next((tmp_path / "first").rglob("config.json")).read_text())
-    assert (recipe["wm"]["wm_batch_size"], recipe["wm"]["imagine_batch"]) == (7, 6)
+    assert (
+        recipe["mbrl"]["dynamics_batch_size"],
+        recipe["mbrl"]["imagine_batch"],
+    ) == (7, 6)
     first = next((tmp_path / "first").rglob("model_step_*.pt"))
     main(
         [
@@ -158,8 +161,8 @@ def test_train_resume_and_evaluate_exported_bundle(
 @pytest.mark.parametrize(
     ("overrides", "error"),
     [
-        (["wm.horizn=4"], "Unknown config field"),
-        (["wm.horizon=nonsense"], "wm.horizon"),
+        (["mbrl.horizn=4"], "Unknown config field"),
+        (["mbrl.horizon=nonsense"], "mbrl.horizon"),
         (["--policy", "svg", "--overlap-env-step"], "recorded real windows"),
     ],
 )

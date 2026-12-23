@@ -15,7 +15,7 @@ log them and averaged over the settled half of the rollout:
 * ``return_norm``: ``Metrics/reference/reset_return_norm_undiscounted``.
 
     python -m imitationlab.evaluation.trainenv_curve \
-        --arm ppo <ckpt_dir> <eval_dir> --arm wm <ckpt_dir> <eval_dir> --csv out.csv
+        --arm ppo <ckpt_dir> <eval_dir> --arm mbrl <ckpt_dir> <eval_dir> --csv out.csv
 """
 
 from __future__ import annotations
@@ -79,7 +79,7 @@ def eval_json_for(ckpt: Path, eval_dir: Path) -> Path | None:
     ``score_tree`` name ``<arm>_seed<s>_<row>_f<frames>.json`` (cluster eval
     stages; one-segment runs, so the file's step is the cumulative frames).
 
-    A WMBPTT light and full checkpoint at one step hold one policy, so the
+    An MBRL light and full checkpoint at one step hold one policy, so the
     launcher's JSON of either names that step's point.
     """
     step = ckpt.stem.rsplit("_", 1)[1]
@@ -96,7 +96,7 @@ def eval_json_for(ckpt: Path, eval_dir: Path) -> Path | None:
 
 def curve_rows(arm: str, ckpt_dir: Path, eval_dir: Path) -> list[dict[str, Any]]:
     rows = []
-    # A WMBPTT light run writes policy_step_<N>.pt; both names at one N are one point.
+    # An MBRL light run writes policy_step_<N>.pt; both names at one N are one point.
     checkpoints = {
         int(ckpt.stem.rsplit("_", 1)[1]): ckpt
         for pattern in ("policy_step_*.pt", "model_step_*.pt")

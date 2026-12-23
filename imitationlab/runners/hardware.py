@@ -284,7 +284,10 @@ def choose_plan(
     plan.overrides.extend(["--num-envs", str(envs)])
     if policy != "ppo":
         plan.overrides.extend(
-            [f"agent.wm.imagine_batch={batch}", f"agent.wm.wm_batch_size={batch}"]
+            [
+                f"agent.mbrl.imagine_batch={batch}",
+                f"agent.mbrl.dynamics_batch_size={batch}",
+            ]
         )
     plan.reasons.append(
         "These are hardware-based estimates; optional calibration measures throughput without asserting tracking quality."

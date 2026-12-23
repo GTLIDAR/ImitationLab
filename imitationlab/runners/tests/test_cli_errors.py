@@ -173,9 +173,9 @@ def test_agent_entry_point_keys_are_stable():
     # Saved runs record these registry keys through --agent.
     assert ENTRY_POINT_ALGORITHM_MAP == {
         "ppo_cfg_entry_point": "PPO",
-        "wmbptt_cfg_entry_point": "WMBPTT",
+        "mbrl_cfg_entry_point": "MBRL",
     }
-    assert agent_entry_point_key("WMBPTT") == "wmbptt_cfg_entry_point"
+    assert agent_entry_point_key("MBRL") == "mbrl_cfg_entry_point"
 
 
 def test_agent_entry_point_resolution(monkeypatch):
@@ -190,11 +190,9 @@ def test_agent_entry_point_resolution(monkeypatch):
     try:
         assert resolve_agent_cfg_entry_point(task, "PPO") == "ppo_cfg_entry_point"
         assert resolve_agent_cfg_entry_point(task, "PPO", "custom_key") == "custom_key"
-        assert resolve_agent_cfg_entry_point(None, "WMBPTT") == (
-            "wmbptt_cfg_entry_point"
-        )
+        assert resolve_agent_cfg_entry_point(None, "MBRL") == ("mbrl_cfg_entry_point")
         with pytest.raises(UserError, match=r"no agent config.*\['PPO'\]"):
-            resolve_agent_cfg_entry_point(task, "WMBPTT")
+            resolve_agent_cfg_entry_point(task, "MBRL")
         with pytest.raises(UserError, match="not registered"):
             resolve_agent_cfg_entry_point("NoSuchImitationTask-v0", "PPO")
     finally:

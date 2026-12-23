@@ -10,23 +10,27 @@ from imitationlab.runners.benchmark import first_reached, motion_board, tracking
 
 
 @pytest.mark.parametrize("policy", ["supermimic", "svg", "diffsr"])
-def test_learning_curve_refuses_world_model_only_warmup(tmp_path, policy):
+def test_learning_curve_refuses_dynamics_only_warmup(tmp_path, policy):
     from imitationlab.runners.benchmark import validate_training_checkpoint
 
     path = tmp_path / "model.pt"
     updated = {"state": {0: {"step": torch.tensor(10.0)}}}
     payload = {
         "policy_state_dict": {"weight": torch.ones(2)},
-        "optimizers": {"wm": updated, "actor": {"state": {}}, "critic": {"state": {}}},
+        "optimizers": {
+            "dynamics": updated,
+            "actor": {"state": {}},
+            "critic": {"state": {}},
+        },
     }
     torch.save(payload, path)
     with pytest.raises(ValueError, match="Missing optimizer updates"):
         validate_training_checkpoint(path, policy)
-    payload["optimizers"] = {"wm": updated}
+    payload["optimizers"] = {"dynamics": updated}
     torch.save(payload, path)
     with pytest.raises(ValueError, match="Missing optimizer update evidence"):
         validate_training_checkpoint(path, policy)
-    payload["optimizers"] = {key: updated for key in ("wm", "actor", "critic")}
+    payload["optimizers"] = {key: updated for key in ("dynamics", "actor", "critic")}
     torch.save(payload, path)
     assert validate_training_checkpoint(path, policy)["optimizer_steps"]["actor"] == 10
 
@@ -45,7 +49,7 @@ def test_learning_curve_requires_ppo_updates(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "counts", [{}, {"wm": 10}, {"wm": 10, "actor": 0, "critic": 0}]
+    "counts", [{}, {"dynamics": 10}, {"dynamics": 10, "actor": 0, "critic": 0}]
 )
 def test_report_refuses_completed_cases_without_policy_updates(tmp_path, counts):
     from imitationlab.evaluation.learning_curves import summarize

@@ -403,7 +403,7 @@ class PPOConfig:
     statistics still see each transition exactly as many times as before.
 
     Why this knob exists (2026-10-25): the full-batch recipe gives the critic
-    3 optimizer steps per 393k-frame rollout, the WMBPTT critic gets 20 per
+    3 optimizer steps per 393k-frame rollout, the MBRL critic gets 20 per
     41k-frame iteration. This isolates "more, smaller critic steps on the same
     targets" as the one PPO-side change. Requires split actor/critic learning
     rates (the critic parameter group). Extra steps are NOT counted in

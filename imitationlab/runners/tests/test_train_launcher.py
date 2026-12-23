@@ -41,7 +41,7 @@ def test_select_interface_and_policy(interface, policy, tmp_path):
 
     assert resolved[resolved.index("--task") + 1] == "imitation-g1-v1"
     assert resolved[resolved.index("--algo") + 1] == (
-        "PPO" if policy == "ppo" else "WMBPTT"
+        "PPO" if policy == "ppo" else "MBRL"
     )
     if interface != "explicit":
         mode = {"fsq": "sonic_fsq", "spectral": "deterministic"}[interface]
@@ -49,8 +49,8 @@ def test_select_interface_and_policy(interface, policy, tmp_path):
         assert f'env.skill_encoder_path="{encoder}"' in resolved
     if policy != "ppo":
         source = "real" if policy == "svg" else "imagined"
-        assert f"agent.wm.actor_source={source}" in resolved
-    assert ("agent.wm.dynamics_model=diffsr" in resolved) == (policy == "diffsr")
+        assert f"agent.mbrl.actor_source={source}" in resolved
+    assert ("agent.mbrl.dynamics_model=diffsr" in resolved) == (policy == "diffsr")
     assert "--args-file" in resolved
     if policy == "ppo":
         assert any(arg.endswith("/g1/ppo.args") for arg in resolved)
@@ -91,15 +91,17 @@ def test_packed_motions_enable_the_compatible_training_defaults(policy, tmp_path
     assert "env.step_mode=graph" in expanded
     assert expanded[-2:] == ["--num-envs", "16"]
     imagined_defaults = policy in (None, "supermimic")
-    assert ("agent.wm.update_graphs=true" in expanded) == imagined_defaults
-    assert ("env.wm_only_observations=true" in expanded) == (policy != "ppo")
-    assert ("agent.wm.wm_batch_size=2048" in expanded) == (policy != "ppo")
-    assert ("agent.wm.actor_source=real" in expanded) == (policy == "svg")
+    assert ("agent.mbrl.update_graphs=true" in expanded) == imagined_defaults
+    assert ("env.state_only_observations=true" in expanded) == (policy != "ppo")
+    assert ("agent.mbrl.dynamics_batch_size=2048" in expanded) == (policy != "ppo")
+    assert ("agent.mbrl.actor_source=real" in expanded) == (policy == "svg")
     if policy == "diffsr":
-        assert "agent.wm.dynamics_model=diffsr" in expanded
-        optimizers = [arg for arg in expanded if arg.startswith("agent.wm.wm_opt=")]
-        assert optimizers[-1] == "agent.wm.wm_opt=adam"
-        assert "agent.wm.wm_structured=true" not in expanded
+        assert "agent.mbrl.dynamics_model=diffsr" in expanded
+        optimizers = [
+            arg for arg in expanded if arg.startswith("agent.mbrl.dynamics_opt=")
+        ]
+        assert optimizers[-1] == "agent.mbrl.dynamics_opt=adam"
+        assert "agent.mbrl.dynamics_structured=true" not in expanded
 
 
 def test_learned_commands_share_learner_defaults_without_explicit_simulator_overrides(
@@ -118,8 +120,8 @@ def test_learned_commands_share_learner_defaults_without_explicit_simulator_over
         "env.data.reference_arrays_dir=/motions",
     ]
     resolved = shlex.split(subprocess.check_output(command, text=True))
-    assert resolved[resolved.index("--algo") + 1] == "WMBPTT"
+    assert resolved[resolved.index("--algo") + 1] == "MBRL"
     expanded = expand_args_files(resolved, environ={})
     assert "env.step_mode=graph" not in expanded
-    assert "agent.wm.wm_warmup_iters=0" in expanded
-    assert "agent.wm.update_graphs=true" in expanded
+    assert "agent.mbrl.dynamics_warmup_iters=0" in expanded
+    assert "agent.mbrl.update_graphs=true" in expanded

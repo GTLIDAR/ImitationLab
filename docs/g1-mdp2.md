@@ -28,7 +28,7 @@ step is 20 ms with four Newton/MJWarp physics substeps.
 | `fsq`, `spectral` | set by the frozen encoder | 990 + command | 184 + command |
 
 The policy features are ten samples of 99 proprioceptive values followed by
-the command. World-model learners read the `wm` observation group.
+the command. Model-based learners read the `state` observation group.
 
 Episodes end on `time_out`, `reference_finished` or `tracking_failed`. The
 first two are truncations. `extras["final_obs"]` holds the observations after

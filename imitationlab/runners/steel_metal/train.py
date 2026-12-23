@@ -4,7 +4,7 @@ import dataclasses
 import json
 import platform
 import torch
-from imitationlab.algorithms.common.world_model.speed_options import (
+from imitationlab.algorithms.common.model_based.speed_options import (
     apply_compile_options,
 )
 from imitationlab.algorithms.diffsr import DiffSR
@@ -16,14 +16,14 @@ from imitationlab.runners.registry import DEFAULT_TASK as TASK
 
 
 def train(cfg, args, library, bank, skill, weights, previous, profile_name):
-    apply_compile_options(cfg.wm)  # process-wide, before anything compiles
+    apply_compile_options(cfg.mbrl)  # process-wide, before anything compiles
     env = SteelG1Env(
         library,
         args.num_envs,
         training=True,
         seed=args.seed,
-        compile_post_step=cfg.wm.compile,
-        discount=cfg.wm.gamma,
+        compile_post_step=cfg.mbrl.compile,
+        discount=cfg.mbrl.gamma,
         reset_fail_share=args.reset_fail_share,
         skill=skill,
         randomize_context=args.randomize_context,

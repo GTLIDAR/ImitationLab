@@ -106,7 +106,7 @@ class IsaacLabWrapper(GymWrapper):
         ``ManagerBasedRLEnv`` / ``DirectRLEnv`` check. Because stock
         ``terminal_obs_reader`` leaves ``info_spec`` unset, TorchRL would run a
         dummy ``rand_step()`` inside ``__init__`` (breaking
-        ``wm_only_observations`` and triggering premature graph capture).
+        ``state_only_observations`` and triggering premature graph capture).
         Substitute :class:`IsaacLabTerminalObsReader`, which declares
         ``info_spec`` upfront.
         """
@@ -238,6 +238,7 @@ class IsaacLabWrapper(GymWrapper):
             obs_space,
             device=self.device,
             categorical_action_encoding=self._categorical_action_encoding,
+            remap_state_to_observation=False,
         )
         if obs_needs_batch:
             observation_spec = observation_spec.expand(
@@ -281,6 +282,20 @@ class IsaacLabWrapper(GymWrapper):
             isinstance(reader, IsaacLabTerminalObsReader) and reader.hand_off_batched
             for reader in self.info_dict_reader
         )
+
+    def read_obs(self, observations):  # type: ignore[override]
+        """Preserve exact Isaac Lab observation group names (including ``'state'``).
+
+        TorchRL's ``GymLikeEnv._read_obs_eager`` unconditionally pops a top-level
+        ``'state'`` key into ``'observation'``; Isaac Lab tasks use ``'state'`` as
+        a first-class observation group alongside ``'policy'`` and ``'critic'``.
+        """
+        if isinstance(observations, Mapping):
+            return {
+                key: self.observation_spec[key].encode(val, ignore_device=True)
+                for key, val in observations.items()
+            }
+        return super().read_obs(observations)
 
     def read_done(self, terminated=None, truncated=None, done=None):  # type: ignore[override]
         terminated, truncated, done, do_break = super().read_done(
@@ -380,14 +395,16 @@ class IsaacLabWrapper(GymWrapper):
             IsaacLabWrapper._normalize_nested_batch_sizes(current)
 
     def _step(self, tensordict: TensorDictBase) -> TensorDictBase:
-        # WMBPTT steps the Isaac env directly; everything that comes through
-        # here reads the groups `wm_only_observations` no longer computes.
+        # MBRL steps the Isaac env directly; everything that comes through
+        # here reads the groups `state_only_observations` no longer computes.
         if getattr(
-            getattr(self._base_isaac_env(), "cfg", None), "wm_only_observations", False
+            getattr(self._base_isaac_env(), "cfg", None),
+            "state_only_observations",
+            False,
         ):
             raise ValueError(
-                "env.wm_only_observations removes the policy and critic groups "
-                "this wrapper returns; it is a WMBPTT-only option."
+                "env.state_only_observations removes the policy and critic groups "
+                "this wrapper returns; it is an MBRL-only option."
             )
         td_out = super()._step(tensordict)
         self._normalize_nested_batch_sizes(td_out)

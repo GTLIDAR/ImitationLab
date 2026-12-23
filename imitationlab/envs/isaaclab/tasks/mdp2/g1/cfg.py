@@ -169,13 +169,13 @@ class ImitationG1EnvCfg(TrackingEnvCfg):
     observation_noise: bool = True
     randomize_context: bool = True
     clean_friction: float = 1.0
-    wm_only_observations: bool = False
-    """Compute only the ``wm`` group. WMBPTT reads nothing else."""
+    state_only_observations: bool = False
+    """Compute only the ``state`` group. MBRL reads nothing else."""
     reset_discount: float = 0.99
     reset_fail_share: float = 0.0
     reset_exclude_names_file: str | None = None
     persist_reset_stats: bool = False
-    """Keep the reset sampler's statistics in resume checkpoints (WMBPTT only)."""
+    """Keep the reset sampler's statistics in resume checkpoints (MBRL only)."""
     reward_kernel_scale: float = 1.0
     reward_heading_velocity: bool = False
 

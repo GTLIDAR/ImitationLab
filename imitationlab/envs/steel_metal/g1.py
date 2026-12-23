@@ -115,7 +115,7 @@ class SteelG1Env:
     def observation(self, ids=slice(None)):
         states = self.states[ids]
         return {
-            "wm": {
+            "state": {
                 "root_state": states[:, :, :13].flatten(1),
                 "joint_state": states[:, :, 13:].flatten(1),
                 "last_action": self.actions[ids].flatten(1),
@@ -134,7 +134,7 @@ class SteelG1Env:
     @torch.no_grad()
     def step_async(self, action):
         """Start the step; ``step_wait`` returns it. The solver runs meanwhile, so
-        a learner can update between the two (``wm.overlap_env_step``)."""
+        a learner can update between the two (``mbrl.overlap_env_step``)."""
         self.physics.begin_step(action, self.context[:, 1:30])
         self._action = action
 
@@ -191,10 +191,10 @@ class SteelG1Env:
         truncated &= ~failed
         return state, action, failed, reward, prop, terminated, truncated
 
-    def make_eval_probe(self, wm, run_dir):
+    def make_eval_probe(self, mbrl, run_dir):
         from imitationlab.envs.steel_metal.probe import SteelEvalProbe
 
-        return SteelEvalProbe(self, wm, run_dir)
+        return SteelEvalProbe(self, mbrl, run_dir)
 
     def close(self):
         self.physics.close()

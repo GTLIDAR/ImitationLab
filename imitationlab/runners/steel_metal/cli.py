@@ -1,4 +1,4 @@
-"""Train and evaluate G1 world-model policies with batched Steel physics."""
+"""Train and evaluate G1 model-based policies with batched Steel physics."""
 
 from __future__ import annotations
 
@@ -83,11 +83,11 @@ def argument_parser():
         "--hardware", choices=("auto", "off", *MAC_PROFILES), default="off"
     )
     train.add_argument("--batch-size", type=int)
-    train.add_argument("--wm-batch-size", type=int)
+    train.add_argument("--dynamics-batch-size", type=int)
     train.add_argument("--imagine-batch", type=int)
     train.add_argument("--horizon", type=int)
     train.add_argument("--critic-epochs", type=int)
-    train.add_argument("--wm-batches-per-iter", type=int)
+    train.add_argument("--dynamics-batches-per-iter", type=int)
     train.add_argument(
         "--env-steps-per-iter",
         type=float,
@@ -110,9 +110,9 @@ def argument_parser():
     )
     train.add_argument("--actor-critic-backend", choices=("torch", "mlx"))
     train.add_argument(
-        "--world-model-backend",
+        "--dynamics-backend",
         choices=("torch", "mlx"),
-        help="mlx runs the world-model update as one compiled MLX function (mps only).",
+        help="mlx runs the dynamics update as one compiled MLX function (mps only).",
     )
     train.add_argument("--frames", type=int, default=10_000_000)
     train.add_argument("--max-train-seconds", type=float, default=600)
@@ -134,7 +134,7 @@ def argument_parser():
 def main(argv=None):
     import torch
 
-    from imitationlab.algorithms.common.world_model.config import supports_mlx_ac
+    from imitationlab.algorithms.common.model_based.config import supports_mlx_ac
     from imitationlab.envs.isaaclab.task_model.g1_task import FrozenSkillEncoder
     from imitationlab.envs.steel_metal.mapped import mapped_library
     from imitationlab.envs.steel_metal.reference import open_reference, resident_library
@@ -167,9 +167,11 @@ def main(argv=None):
             parser.error("--env-steps-per-iter must be finite and positive")
         if any(
             n is not None and n < 1
-            for n in (args.critic_epochs, args.wm_batches_per_iter)
+            for n in (args.critic_epochs, args.dynamics_batches_per_iter)
         ):
-            parser.error("--critic-epochs and --wm-batches-per-iter must be positive")
+            parser.error(
+                "--critic-epochs and --dynamics-batches-per-iter must be positive"
+            )
         if not math.isfinite(args.max_train_seconds) or args.max_train_seconds <= 0:
             parser.error("--max-train-seconds must be finite and positive")
         if any(not math.isfinite(t) or t <= 0 for t in args.checkpoint_seconds):
@@ -225,28 +227,28 @@ def main(argv=None):
     if args.command == "train":
         cfg = build_config(args, len(qpos), weights, profile)
         apply_overrides(parser, cfg, args, overrides)
-        if min(cfg.wm.wm_batch_size, cfg.wm.imagine_batch) < 1:
-            parser.error("World-model and imagination batch sizes must be positive")
+        if min(cfg.mbrl.dynamics_batch_size, cfg.mbrl.imagine_batch) < 1:
+            parser.error("Dynamics and imagination batch sizes must be positive")
         args.num_envs, args.seed, args.device = cfg.env.num_envs, cfg.seed, cfg.device
-        wm = cfg.wm
+        mbrl = cfg.mbrl
         if not 0 <= args.reset_fail_share < 1:
             parser.error("env.reset_fail_share must be in [0, 1)")
-        if not supports_mlx_ac(wm, args.device):
-            wm.ac_update_backend = "torch"
+        if not supports_mlx_ac(mbrl, args.device):
+            mbrl.ac_update_backend = "torch"
         if (
             args.device != "mps"
-            or wm.dynamics_model != "mlp"
-            or not wm.wm_structured
-            or wm.no_sync
+            or mbrl.dynamics_model != "mlp"
+            or not mbrl.dynamics_structured
+            or mbrl.no_sync
         ):
-            wm.wm_update_backend = "torch"
+            mbrl.dynamics_update_backend = "torch"
         if (
             args.device not in ("cpu", "mps")
             or args.num_envs < 1
             or args.contact_refresh_substeps not in range(1, 5)
         ):
             parser.error("Invalid Steel device, num_envs or contact_refresh_substeps")
-        if wm.overlap_env_step and "real" in (wm.actor_source, wm.critic_source):
+        if mbrl.overlap_env_step and "real" in (mbrl.actor_source, mbrl.critic_source):
             parser.error(
                 "--overlap-env-step is incompatible with recorded real windows"
             )
@@ -260,8 +262,8 @@ def main(argv=None):
             bank["lengths"],
             bank["qpos_sha256"],
             args.mapped_references,
-            goal_frames=10 if cfg and cfg.wm.goal_table else 0,
-            body_table=bool(cfg and cfg.wm.reference_body_table),
+            goal_frames=10 if cfg and cfg.mbrl.goal_table else 0,
+            body_table=bool(cfg and cfg.mbrl.reference_body_table),
         )
     else:
         library = resident_library(qpos, bank["lengths"], args.device)

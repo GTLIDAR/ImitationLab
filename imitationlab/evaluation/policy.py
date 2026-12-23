@@ -158,8 +158,8 @@ def load_frozen_low_level_tracker(
 def load_for_inference(agent: object, checkpoint_path: str | Path) -> None:
     """Restore ``agent`` to score ``checkpoint_path``, by its inference load if any.
 
-    ``WMBPTT.load_policy`` reads the policy and its metadata only, so a run with
-    other world-model sizes or optimizers scores on the agent the task's
+    ``MBRL.load_policy`` reads the policy and its metadata only, so a run with
+    other dynamics-model sizes or optimizers scores on the agent the task's
     default config builds. Agents without an inference load use ``load_model``.
     """
 

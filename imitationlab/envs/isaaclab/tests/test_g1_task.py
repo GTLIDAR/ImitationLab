@@ -273,7 +273,7 @@ def test_context_normalization_and_critic_dimensions():
     assert value.shape == (1, 914)
     assert t.critic_obs_dim == 914
     assert torch.equal(value[:, 151:184], normalize_context(xi))
-    assert t.wm_input(state, torch.zeros(1, 29), xi).shape == (1, 133)
+    assert t.dynamics_input(state, torch.zeros(1, 29), xi).shape == (1, 133)
 
 
 def test_persistent_noise_repeats_reset_draw_and_survives_shift():
@@ -616,9 +616,9 @@ def test_explicit_matched_window_is_the_explicit_goal_regrouped(tmp_path, frame_
 def test_state_math_matches_pytorch():
     mx = pytest.importorskip("mlx.core")
     from imitationlab.envs.isaaclab.task_model import g1_math
-    from imitationlab.envs.isaaclab.task_model.mlx import G1WorldModelMath
+    from imitationlab.envs.isaaclab.task_model.mlx import G1DynamicsMath
 
-    task = G1WorldModelMath()
+    task = G1DynamicsMath()
     a, b = torch.randn(2, 64, 71, generator=torch.Generator().manual_seed(1))
     a[:, 3:7] = torch.nn.functional.normalize(a[:, 3:7], dim=-1)
     b = g1_math.integrate(a, (b[:, :70] * 0.05))
@@ -631,7 +631,9 @@ def test_state_math_matches_pytorch():
     mirror = g1_math.G1Mirror("cpu")
     pairs = (
         (
-            task.wm_input(ma, mx.array(action.numpy()), mx.array(context.numpy())),
+            task.dynamics_input(
+                ma, mx.array(action.numpy()), mx.array(context.numpy())
+            ),
             torch.cat(
                 (
                     g1_math.invariant_features(a),

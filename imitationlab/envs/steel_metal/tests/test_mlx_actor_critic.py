@@ -5,8 +5,8 @@ from collections import defaultdict
 import pytest
 import torch
 
-from imitationlab.algorithms.common.world_model.learner import deployed_policy
-from imitationlab.algorithms.supermimic import SuperMimic, WMBPTTTrainerConfig
+from imitationlab.algorithms.common.model_based.learner import deployed_policy
+from imitationlab.algorithms.supermimic import ModelBasedTrainerConfig, SuperMimic
 from imitationlab.envs.steel_metal.tests.test_mlx_imagination import fixture
 
 mx = pytest.importorskip("mlx.core")
@@ -18,19 +18,19 @@ def make_learner(tmp_path):
         task = fixture()
         env = task.isaac_env
         env.batch_size = torch.Size([8])
-        cfg = WMBPTTTrainerConfig()
+        cfg = ModelBasedTrainerConfig()
         cfg.device = cfg.env.device = "mps"
         cfg.logger.backend, cfg.logger.log_dir = "", str(tmp_path)
-        wm = cfg.wm
-        wm.actor_opt, wm.actor_residual, wm.bf16 = opt, residual, bf16
-        wm.wm_structured = wm.reference_window = True
-        wm.goal_table = wm.reference_body_table = True
-        wm.actor_ema = 0.85
-        wm.actor_hidden = wm.critic_hidden = wm.wm_hidden = [32, 32]
-        wm.contact_reward = 0.25
-        wm.imagine_batch, wm.horizon = 8, 3
-        wm.actor_horizon = 2 if residual else 0
-        wm.critic_epochs, wm.critic_minibatches = 2, 2
+        mbrl = cfg.mbrl
+        mbrl.actor_opt, mbrl.actor_residual, mbrl.bf16 = opt, residual, bf16
+        mbrl.dynamics_structured = mbrl.reference_window = True
+        mbrl.goal_table = mbrl.reference_body_table = True
+        mbrl.actor_ema = 0.85
+        mbrl.actor_hidden = mbrl.critic_hidden = mbrl.dynamics_hidden = [32, 32]
+        mbrl.contact_reward = 0.25
+        mbrl.imagine_batch, mbrl.horizon = 8, 3
+        mbrl.actor_horizon = 2 if residual else 0
+        mbrl.critic_epochs, mbrl.critic_minibatches = 2, 2
         agent = SuperMimic(env, cfg)
         agent.ensure_replay()
         rank = torch.arange(8, device="mps") % 2
@@ -89,8 +89,8 @@ def test_update_and_native_resume(
     agent.save_model(native)
     agent.load_model(str(initial))
     agent.actor.obs_norm.mean.add_(0.125)
-    agent.config.wm.ac_update_backend = "mlx"
-    from imitationlab.algorithms.common.world_model.mlx.actor_critic import (
+    agent.config.mbrl.ac_update_backend = "mlx"
+    from imitationlab.algorithms.common.model_based.mlx.actor_critic import (
         MLXActorCritic,
     )
 
@@ -101,13 +101,13 @@ def test_update_and_native_resume(
         noise = torch.stack(
             [
                 2 * torch.rand((b, start[1].shape[-1]), device="mps") - 1
-                for _ in range(ac.wm.horizon)
+                for _ in range(ac.mbrl.horizon)
             ]
         )
         perms = torch.stack(
             [
-                torch.randperm(b * ac.wm.horizon, device="mps")
-                for _ in range(ac.wm.critic_epochs)
+                torch.randperm(b * ac.mbrl.horizon, device="mps")
+                for _ in range(ac.mbrl.critic_epochs)
             ]
         )
         return compiled_update(ac, start, *args, noise=noise, perms=perms)
@@ -156,20 +156,20 @@ def test_update_and_native_resume(
     torch.testing.assert_close(
         deployed.state_dict(), agent.policy_avg.state_dict(), rtol=0, atol=0
     )
-    assert set(checkpoint["optimizers"]) == {"wm", "actor", "critic"}
+    assert set(checkpoint["optimizers"]) == {"dynamics", "actor", "critic"}
     assert all(
         int(s["step"]) == 8
         for s in checkpoint["optimizers"]["critic"]["state"].values()
     )
-    agent.config.wm.ac_update_backend = "torch"
+    agent.config.mbrl.ac_update_backend = "torch"
     agent.load_model(str(trained))
     assert torch.isfinite(torch.tensor(list(update(agent).values()))).all()
 
 
 def test_nonfinite_gradient_skips_weights_and_moments(make_learner):
     agent = make_learner(False, "adam", False)
-    agent.config.wm.ac_update_backend = "mlx"
-    agent.config.wm.critic_fit = False
+    agent.config.mbrl.ac_update_backend = "mlx"
+    agent.config.mbrl.critic_fit = False
     update(agent)
     before = [p.detach().clone() for p in agent.actor.parameters()]
     agent._imagination_start()[1].fill_(float("nan"))
@@ -183,16 +183,16 @@ def test_nonfinite_gradient_skips_weights_and_moments(make_learner):
 
 
 def test_shared_dynamics_publish_at_checkpoint(make_learner, monkeypatch):
-    from imitationlab.algorithms.common.world_model.mlx import (
+    from imitationlab.algorithms.common.model_based.mlx import (
         actor_critic as mlx_actor_critic,
     )
-    from imitationlab.envs.steel_metal.tests.test_mlx_world_model import _window
+    from imitationlab.envs.steel_metal.tests.test_mlx_dynamics import _window
 
     agent = make_learner(True, "adam", False)
-    wm = agent.config.wm
-    wm.wm_update_backend = wm.ac_update_backend = "mlx"
-    model = agent._mlx_world_model()
-    win = {k: v.to("mps") for k, v in _window(8, wm.wm_window).items()}
+    mbrl = agent.config.mbrl
+    mbrl.dynamics_update_backend = mbrl.ac_update_backend = "mlx"
+    model = agent._mlx_dynamics_model()
+    win = {k: v.to("mps") for k, v in _window(8, mbrl.dynamics_window).items()}
     before = agent.dynamics.net[-1].weight.detach().clone()
     model.step_many([win], publish=False)
     bridge = mlx_actor_critic._import
@@ -212,7 +212,7 @@ def test_shared_dynamics_publish_at_checkpoint(make_learner, monkeypatch):
 
 
 def test_elu_forward_and_gradient_match_torch():
-    from imitationlab.algorithms.common.world_model.mlx.actor_critic import _activation
+    from imitationlab.algorithms.common.model_based.mlx.actor_critic import _activation
 
     x = torch.tensor([-1000.0, -1.0, 0.0, 1.0, 90.0, 1000.0], requires_grad=True)
     expected = torch.nn.functional.elu(x)
@@ -230,7 +230,7 @@ def test_elu_forward_and_gradient_match_torch():
 
 def test_nonfinite_critic_minibatch_preserves_adam_state(make_learner):
     agent = make_learner(False, "adam", False)
-    agent.config.wm.ac_update_backend = "mlx"
+    agent.config.mbrl.ac_update_backend = "mlx"
     update(agent)
     ac = agent._mlx_ac
     before = ac.critic_state
@@ -244,11 +244,11 @@ def test_nonfinite_critic_minibatch_preserves_adam_state(make_learner):
             assert mx.array_equal(after[group][k], v).item()
 
 
-def test_native_wm_eval_matches_published_model(make_learner, monkeypatch):
+def test_native_dynamics_eval_matches_published_model(make_learner, monkeypatch):
     agent = make_learner(True, "adam", True)
-    wm = agent.config.wm
-    wm.wm_update_backend = wm.ac_update_backend = "mlx"
-    wm.eval_window, wm.eval_batch = 32, 32
+    mbrl = agent.config.mbrl
+    mbrl.dynamics_update_backend = mbrl.ac_update_backend = "mlx"
+    mbrl.eval_window, mbrl.eval_batch = 32, 32
     rp = agent.ensure_replay()
     state, _, action, ctx, rank, frame = agent._imagination_start()
     for j in range(70):
@@ -262,8 +262,8 @@ def test_native_wm_eval_matches_published_model(make_learner, monkeypatch):
             torch.full_like(rank, j),
             torch.zeros_like(rank, dtype=torch.bool),
         )
-    agent._update_world_model(defaultdict(list))
-    hybrid = agent._mlx_world_model()
+    agent._fit_dynamics(defaultdict(list))
+    hybrid = agent._mlx_dynamics_model()
     with monkeypatch.context() as patch:
         patch.setattr(
             hybrid,
@@ -271,20 +271,20 @@ def test_native_wm_eval_matches_published_model(make_learner, monkeypatch):
             lambda: pytest.fail("evaluation published model weights"),
         )
         torch.manual_seed(31)
-        actual = agent._wm_eval()
+        actual = agent._dynamics_eval()
     hybrid.publish_to_torch()
-    wm.wm_update_backend = "torch"
+    mbrl.dynamics_update_backend = "torch"
     torch.manual_seed(31)
-    expected = agent._wm_eval()
+    expected = agent._dynamics_eval()
     assert actual.keys() == expected.keys()
-    assert "wm_eval/k32_windows" in actual
+    assert "dynamics_eval/k32_windows" in actual
     for k in expected:
         assert actual[k] == pytest.approx(expected[k], rel=2e-3, abs=2e-4), k
 
 
 @pytest.mark.parametrize("bf16", [False, True])
 def test_prenormalized_critic_fit_matches_minibatch_normalization(make_learner, bf16):
-    from imitationlab.algorithms.common.world_model.mlx.actor_critic import (
+    from imitationlab.algorithms.common.model_based.mlx.actor_critic import (
         MLXActorCritic,
     )
     from mlx.utils import tree_flatten
@@ -319,7 +319,7 @@ def test_prenormalized_critic_fit_matches_minibatch_normalization(make_learner, 
 
 
 def test_nonfinite_imagined_obs_does_not_poison_critic_norm(make_learner):
-    from imitationlab.algorithms.common.world_model.mlx.actor_critic import (
+    from imitationlab.algorithms.common.model_based.mlx.actor_critic import (
         MLXActorCritic,
     )
 

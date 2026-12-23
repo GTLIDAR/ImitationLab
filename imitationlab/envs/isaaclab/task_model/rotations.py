@@ -1,4 +1,4 @@
-"""Batched, differentiable SO(3) helpers for the world model (quaternions w, x, y, z).
+"""Batched, differentiable SO(3) helpers for the dynamics model (quaternions w, x, y, z).
 
 Quaternion-to-matrix and rot6d live in ``teleop.g1_kinematics``.
 """
