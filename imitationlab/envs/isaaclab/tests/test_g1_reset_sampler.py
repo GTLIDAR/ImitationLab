@@ -710,3 +710,35 @@ def test_invalid_exclusions_are_refused() -> None:
         _sampler().exclude(torch.tensor([2]))
     with pytest.raises(ValueError, match="no clip would remain"):
         _sampler().exclude(torch.tensor([0, 1]))
+
+
+def test_soft_modes_raw_floor_uniform_and_invalid() -> None:
+    lengths = torch.tensor([120, 55])
+    with pytest.raises(ValueError, match="soft_mode"):
+        G1ResetSampler(lengths, num_envs=4, soft_mode="bounded")
+
+    raw = G1ResetSampler(lengths, num_envs=4, soft_mode="raw")
+    flr = G1ResetSampler(lengths, num_envs=4, soft_mode="floor")
+    uni = G1ResetSampler(lengths, num_envs=4, soft_mode="uniform")
+    for s in (raw, flr, uni):
+        s.bin_G[:] = torch.tensor([-5.0, 0.0, 2.0, 3.0, 4.0])
+    # Raw softmax puts almost all mass on negative bin_G; floor clamps negative returns to 0;
+    # uniform ignores bin_G completely.
+    assert float(raw._soft()[0]) > 0.99
+    assert float(flr._soft()[0]) == pytest.approx(float(flr._soft()[1]))
+    torch.testing.assert_close(uni._soft(), torch.full((5,), 0.2))
+
+
+def test_live_fail_share_updates_probabilities_in_place() -> None:
+    s = _sampler(fail_share=0.3)
+    s.bin_fail[:] = torch.tensor([0.0, 1.0, 0.0, 0.0, 0.0])
+    with pytest.raises(RuntimeError, match="enable_live_fail_share"):
+        s.set_live_fail_share(0.1)
+    p_static = s.sampling_probabilities().clone()
+    s.enable_live_fail_share()
+    torch.testing.assert_close(s.sampling_probabilities(), p_static)
+    s.set_live_fail_share(0.05)
+    p_decayed = s.sampling_probabilities()
+    assert float(p_decayed[0]) < float(p_static[0])
+    with pytest.raises(ValueError, match="live fail_share"):
+        s.set_live_fail_share(1.0)

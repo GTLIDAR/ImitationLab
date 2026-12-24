@@ -169,10 +169,14 @@ class ImitationG1EnvCfg(TrackingEnvCfg):
     observation_noise: bool = True
     randomize_context: bool = True
     clean_friction: float = 1.0
+    self_collision_enabled: bool = True
+    """Enable Newton robot self-collisions on the G1 articulation."""
     state_only_observations: bool = False
     """Compute only the ``state`` group. MBRL reads nothing else."""
     reset_discount: float = 0.99
     reset_fail_share: float = 0.0
+    reset_soft_mode: str = "raw"
+    """Return-based softmax mode in ``G1ResetSampler``: ``raw``, ``floor``, ``uniform``."""
     reset_exclude_names_file: str | None = None
     persist_reset_stats: bool = False
     """Keep the reset sampler's statistics in resume checkpoints (MBRL only)."""
@@ -200,7 +204,9 @@ class ImitationG1EnvCfg(TrackingEnvCfg):
         robot.prim_path = "{ENV_REGEX_NS}/Robot"
         robot.spawn.activate_contact_sensors = False
         robot.spawn.articulation_props = [
-            NewtonArticulationCfg(self_collision_enabled=False)
+            NewtonArticulationCfg(
+                self_collision_enabled=bool(self.self_collision_enabled)
+            )
         ]
         robot.spawn.rigid_props = {
             "/.*": [
@@ -238,6 +244,11 @@ class ImitationG1EnvCfg(TrackingEnvCfg):
             raise ValueError(f"step_mode must be one of {STEP_MODES}.")
         # The frozen encoder runs in eager Torch, outside CUDA graphs.
         self.capture = self.step_mode == "graph" and not self.skill_encoder_path
+        self.scene.robot.spawn.articulation_props = [
+            NewtonArticulationCfg(
+                self_collision_enabled=bool(self.self_collision_enabled)
+            )
+        ]
         self.sim.render_interval = int(self.decimation)
         self.resolved_data = self.data.resolve(
             sim_dt=float(self.sim.dt),
@@ -273,6 +284,10 @@ class ImitationG1EnvCfg(TrackingEnvCfg):
                 )
         if not 0.0 <= self.reset_fail_share < 1.0:
             raise ValueError("reset_fail_share must lie in [0, 1).")
+        if str(self.reset_soft_mode) not in ("raw", "floor", "uniform"):
+            raise ValueError(
+                f"reset_soft_mode must be one of ('raw', 'floor', 'uniform'), got {self.reset_soft_mode!r}."
+            )
         if not self.reward_kernel_scale > 0.0:
             raise ValueError("reward_kernel_scale must be positive.")
         if self.graph_reference_source not in ("arrays", "library"):

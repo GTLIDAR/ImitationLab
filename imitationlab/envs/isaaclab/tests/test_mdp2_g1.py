@@ -95,6 +95,7 @@ def test_config_resolves_and_serializes(tmp_path, manifest):
     for fields, match in (
         ({"step_mode": "fast"}, "step_mode"),
         ({"pinned_reset": True, "reset_fail_share": 0.3}, "reset_fail_share"),
+        ({"reset_soft_mode": "invalid"}, "reset_soft_mode"),
         ({"reward_kernel_scale": 0.0}, "reward_kernel_scale"),
     ):
         with pytest.raises(ValueError, match=match):

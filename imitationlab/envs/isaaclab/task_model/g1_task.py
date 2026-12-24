@@ -293,6 +293,7 @@ class G1TrackingTask:
         termination_temperature: float = 0.02,
         contact_reward: float = 0.0,
         ref_contact_fix: bool = False,
+        dynamics_phys_input: str = "none",
     ) -> None:
         if contact_reward < 0:
             raise ValueError(
@@ -379,6 +380,14 @@ class G1TrackingTask:
             self._reference_contact = reference_contact(
                 self.library, self.ref_contact_fix
             )
+        self.dynamics_phys_input = str(dynamics_phys_input)
+        if self.dynamics_phys_input not in ("none", "pd"):
+            raise ValueError(
+                f"dynamics_phys_input must be one of ('none', 'pd'), got {self.dynamics_phys_input!r}."
+            )
+        if self.dynamics_phys_input == "pd":
+            self._dyn_action_scale = self._action_scale("mbrl.dynamics_phys_input")
+            self.dynamics_input_dim = G1TrackingTask.dynamics_input_dim + ACTION_DIM
 
     @property
     def policy_goal_dim(self) -> int:
@@ -425,9 +434,14 @@ class G1TrackingTask:
         return self.library.frames_left(rank, frame) >= horizon
 
     def dynamics_input(self, state: Tensor, action: Tensor, context: Tensor) -> Tensor:
-        return torch.cat(
+        base = torch.cat(
             (invariant_features(state), action, normalize_context(context)), -1
         )
+        if self.dynamics_phys_input == "none":
+            return base
+        _, _, _, _, q, _ = unpack(state)
+        q_target = self.default_q + action * self._dyn_action_scale + context[..., 1:30]
+        return torch.cat((base, q_target - q), dim=-1)
 
     def proprio(
         self, states: Tensor, actions: Tensor, context: Tensor, noise: bool

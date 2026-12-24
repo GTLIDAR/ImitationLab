@@ -21,7 +21,7 @@ import os
 from collections.abc import MutableMapping, Sequence
 from pathlib import Path
 
-from imitationlab.paths import REPO_ROOT
+from imitationlab.paths import REPO_ROOT, recipes_root
 
 FLAG = "--args-file"
 ENV_PREFIX = "%env "
@@ -35,6 +35,13 @@ def _resolve(raw: str, base: Path | None) -> Path:
     for root in roots:
         if (root / path).is_file():
             return (root / path).resolve()
+    if path.parts[:2] == ("experiments", "recipes"):
+        try:
+            installed = recipes_root().joinpath(*path.parts[2:])
+        except FileNotFoundError:
+            installed = None
+        if installed is not None and installed.is_file():
+            return installed.resolve()
     tried = ", ".join(str(root) for root in roots)
     raise FileNotFoundError(f"{FLAG} {raw}: not found under {tried}")
 

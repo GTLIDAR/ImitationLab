@@ -13,9 +13,9 @@ import sys
 
 import gymnasium as gym
 import pytest
-from isaaclab_tasks.utils import resolve_task_config
 
-import imitationlab.envs.isaaclab.tasks  # noqa: F401  (registers the gym tasks)
+import imitationlab.envs.isaaclab.tasks  # noqa: F401  (registers the gym tasks & compat shim)
+from isaaclab_tasks.utils import resolve_task_config
 from imitationlab.paths import REPO_ROOT
 from imitationlab.runners.provenance.config_keys import unknown_config_keys
 
@@ -30,7 +30,9 @@ TASK_IDS = sorted(
 TASK = "imitation-g1-v1"
 TASK_OPTIONS = {
     "state_only_observations": "true",
+    "self_collision_enabled": "false",
     "reset_fail_share": "0.3",
+    "reset_soft_mode": "uniform",
     "reward_kernel_scale": "0.7",
     "reward_heading_velocity": "true",
     "persist_reset_stats": "true",

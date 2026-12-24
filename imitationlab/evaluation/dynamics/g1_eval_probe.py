@@ -114,7 +114,13 @@ EVAL_OVERRIDES = (
     "env.state_only_observations=true",
 )
 #: Trainer overrides the worker's env takes over: the physics preset and the bank.
-CARRIED_PREFIXES = ("physics=", "presets=", "renderer=", "env.data.")
+CARRIED_PREFIXES = (
+    "physics=",
+    "presets=",
+    "renderer=",
+    "env.data.",
+    "env.self_collision_enabled=",
+)
 MEMORY_PREFIXES = ("env.library_", "env.graph_reference_source=")
 #: BlinkMimic's graph warm-up: its first sweep applies three steps earlier.
 FIRST_SWEEP_WARMUP = 3

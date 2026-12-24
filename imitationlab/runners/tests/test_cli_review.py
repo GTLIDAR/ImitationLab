@@ -171,12 +171,22 @@ def test_checkpoint_restores_resolved_seed_and_mbrl(tmp_path, capsys, action):
 
 def test_installed_recipes_are_available_without_a_checkout(tmp_path, monkeypatch):
     from imitationlab import paths
+    from imitationlab.runners import args_file
 
     installed = tmp_path / "prefix/share/imitationlab/recipes"
-    installed.mkdir(parents=True)
-    monkeypatch.setattr(paths, "REPO_ROOT", tmp_path / "workspace")
+    recipe = installed / "g1" / "bones_seed_h200.args"
+    recipe.parent.mkdir(parents=True)
+    recipe.write_text("env.self_collision_enabled=true\n")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(paths, "REPO_ROOT", workspace)
+    monkeypatch.setattr(args_file, "REPO_ROOT", workspace)
     monkeypatch.setattr(sys, "prefix", str(tmp_path / "prefix"))
+    monkeypatch.chdir(workspace)
     assert paths.recipes_root() == installed
+    assert args_file.expand_args_files(
+        ["--args-file", "experiments/recipes/g1/bones_seed_h200.args"], environ={}
+    ) == ["env.self_collision_enabled=true"]
 
 
 def test_every_recipe_file_is_installed_with_the_package():
@@ -191,7 +201,8 @@ def test_every_recipe_file_is_installed_with_the_package():
     listed = {path for paths in data_files.values() for path in paths}
     recipes = {
         path.relative_to(REPO_ROOT).as_posix()
-        for path in (REPO_ROOT / "experiments" / "recipes").rglob("*.args")
+        for pattern in ("*.args", "*.txt")
+        for path in (REPO_ROOT / "experiments" / "recipes").rglob(pattern)
     }
     assert recipes <= listed, sorted(recipes - listed)
 

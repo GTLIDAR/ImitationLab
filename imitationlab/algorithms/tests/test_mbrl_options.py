@@ -440,3 +440,78 @@ def test_the_per_step_option_paths_do_not_synchronize() -> None:
     finally:
         torch.cuda.set_sync_debug_mode("default")
     assert agent._return_sums.tolist()[1] == 1.0
+
+
+def test_delayed_cosine_and_reset_fail_schedule_options() -> None:
+    validate_options(
+        config(
+            dynamics_phys_input="pd",
+            lr_cosine_start_iter=5000,
+            lr_cosine_iters=9200,
+            lr_final_ratio=0.10,
+            reset_fail_start_iter=4600,
+            reset_fail_end_iter=7600,
+            reset_fail_final_share=0.05,
+        ),
+        TASK,
+    )
+    for bad, match in (
+        ({"dynamics_phys_input": "legs"}, "dynamics_phys_input"),
+        (
+            {"dynamics_phys_input": "pd", "dynamics_model": "diffsr"},
+            "dynamics_model='mlp'",
+        ),
+        (
+            {"dynamics_phys_input": "pd", "dynamics_update_backend": "mlx"},
+            "torch dynamics",
+        ),
+        (
+            {"dynamics_phys_input": "pd", "ac_update_backend": "mlx"},
+            "torch dynamics",
+        ),
+        ({"lr_cosine_start_iter": 100, "lr_cosine_iters": 100}, "lr_cosine_start_iter"),
+        ({"lr_final_ratio": 1.5}, "lr_final_ratio"),
+        ({"reset_fail_start_iter": 100}, "reset_fail_final_share"),
+        (
+            {
+                "reset_fail_start_iter": 500,
+                "reset_fail_end_iter": 500,
+                "reset_fail_final_share": 0.05,
+            },
+            "reset_fail_start_iter/end_iter",
+        ),
+        (
+            {
+                "reset_fail_start_iter": 0,
+                "reset_fail_end_iter": 100,
+                "reset_fail_final_share": 1.0,
+            },
+            "reset_fail_final_share",
+        ),
+    ):
+        with pytest.raises(ValueError, match=match):
+            validate_options(config(**bad), TASK)
+
+    agent = harness.make_agent(
+        lr_cosine_start_iter=5000,
+        lr_cosine_iters=9200,
+        lr_final_ratio=0.10,
+        reset_fail_start_iter=4600,
+        reset_fail_end_iter=7600,
+        reset_fail_final_share=0.05,
+    )
+    agent._iteration = 0
+    assert agent._lr_factor() == pytest.approx(1.0)
+    agent._iteration = 5000
+    assert agent._lr_factor() == pytest.approx(1.0)
+    agent._iteration = 7100
+    assert agent._lr_factor() == pytest.approx(0.55)
+    agent._iteration = 9200
+    assert agent._lr_factor() == pytest.approx(0.10)
+    agent._iteration = 15000
+    assert agent._lr_factor() == pytest.approx(0.10)
+    assert agent._reset_fail_share_at(0, 0.30) == pytest.approx(0.30)
+    assert agent._reset_fail_share_at(4600, 0.30) == pytest.approx(0.30)
+    assert agent._reset_fail_share_at(6100, 0.30) == pytest.approx(0.175)
+    assert agent._reset_fail_share_at(7600, 0.30) == pytest.approx(0.05)
+    assert agent._reset_fail_share_at(15000, 0.30) == pytest.approx(0.05)

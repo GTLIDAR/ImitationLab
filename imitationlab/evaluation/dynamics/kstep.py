@@ -101,6 +101,8 @@ def main() -> int:
             task_kwargs.update(
                 goal_mode=str(cfg.get("goal", "explicit")), skill_encoder=goal_encoder
             )
+        if str(cfg.get("dynamics_phys_input", "none")) != "none":
+            task_kwargs.update(dynamics_phys_input=str(cfg["dynamics_phys_input"]))
         task_model = cfg.get("task_model", ModelBasedConfig.task_model)
         task = load_task(
             task_model,

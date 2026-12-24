@@ -27,6 +27,7 @@ from imitationlab.envs.isaaclab.task_model.g1_kinematics import (
     G1_ISAACLAB_JOINT_NAMES,
 )
 from imitationlab.envs.isaaclab.task_model.g1_math import G1ReferenceLibrary
+from imitationlab.paths import recipes_root
 
 __all__ = [
     "G1BankData",
@@ -425,13 +426,26 @@ def resolve_excluded_ranks(
     """Ranks named by ``reset_exclude_names_file``.
 
     One name per line, ``#`` starts a comment; a relative path is taken from the
-    repository root. An empty setting excludes nothing.
+    repository root, falling back to installed recipe data files for
+    ``experiments/recipes/...`` paths and finally the current working directory.
+    An empty setting excludes nothing.
     """
     if not str(exclude_names_file):
         return []
     path = Path(exclude_names_file)
     if not path.is_absolute():
-        path = _REPOSITORY_ROOT / path
+        candidate = _REPOSITORY_ROOT / path
+        if candidate.is_file():
+            path = candidate
+        elif path.parts[:2] == ("experiments", "recipes"):
+            try:
+                installed = recipes_root().joinpath(*path.parts[2:])
+            except FileNotFoundError:
+                path = candidate
+            else:
+                path = installed if installed.is_file() else candidate
+        elif not path.is_file():
+            path = candidate
     names = [line.split("#")[0].strip() for line in path.read_text().splitlines()]
     rank_of = {name: rank for rank, name in enumerate(motion_names)}
     missing = [name for name in names if name and name not in rank_of]

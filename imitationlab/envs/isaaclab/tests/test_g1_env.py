@@ -64,7 +64,12 @@ def test_robot_and_physics_are_the_replica_contract():
     )
     assert solver.use_mujoco_contacts
     (articulation,) = cfg.scene.robot.spawn.articulation_props
-    assert not articulation.self_collision_enabled
+    assert articulation.self_collision_enabled
+    opt_out = ImitationG1EnvCfg()
+    opt_out.self_collision_enabled = False
+    opt_out.resolve()
+    (articulation_off,) = opt_out.scene.robot.spawn.articulation_props
+    assert not articulation_off.self_collision_enabled
     assert cfg.scene.robot.soft_joint_pos_limit_factor == 0.9
     assert cfg.clean_friction == 1.0 and cfg.randomize_context
     assert cfg.episode_length_s == 10 and not cfg.is_finite_horizon

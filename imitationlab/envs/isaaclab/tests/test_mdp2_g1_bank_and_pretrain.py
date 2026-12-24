@@ -201,6 +201,25 @@ def test_packed_bank(arrays_dir: Path, tmp_path: Path) -> None:
         load_g1_bank_data(reference_arrays_dir=arrays_dir, persist_id="other")
 
 
+def test_resolve_excluded_ranks_wheel_recipe_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from imitationlab.envs.isaaclab.tasks.mdp2.g1 import bank as g1_bank
+
+    installed = tmp_path / "prefix" / "share" / "imitationlab" / "recipes"
+    exclude_file = installed / "g1" / "bones_seed_union_exclude.txt"
+    exclude_file.parent.mkdir(parents=True)
+    exclude_file.write_text("# installed wheel recipe mask\ndance\nwalk\n")
+
+    monkeypatch.setattr(g1_bank, "_REPOSITORY_ROOT", tmp_path / "site_packages")
+    monkeypatch.setattr(g1_bank, "recipes_root", lambda: installed)
+    assert resolve_excluded_ranks(
+        NAMES, "experiments/recipes/g1/bones_seed_union_exclude.txt"
+    ) == [0, 2]
+    with pytest.raises(FileNotFoundError):
+        resolve_excluded_ranks(NAMES, "experiments/recipes/g1/missing_mask.txt")
+
+
 @pytest.mark.parametrize("source", ["manifest", "arrays"])
 def test_macro_batch_contract(source, manifest, arrays_dir) -> None:
     cfg = _env_cfg(**{source: manifest if source == "manifest" else arrays_dir})

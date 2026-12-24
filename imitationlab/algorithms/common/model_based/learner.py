@@ -94,6 +94,7 @@ RESUME_MATCH: dict[str, Any] = {
     "dynamics_opt": "adam",
     "actor_residual": False,
     "dynamics_structured": False,
+    "dynamics_phys_input": "none",
 }
 """``mbrl`` fields a resumed run must share with its checkpoint, with the value a
 checkpoint from before the field implies: they set which optimizers and which
@@ -324,6 +325,8 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
             )
         if mbrl.skill_bf16:
             task_kwargs.update(skill_bf16=True)
+        if str(mbrl.dynamics_phys_input) != "none":
+            task_kwargs.update(dynamics_phys_input=str(mbrl.dynamics_phys_input))
         self.task: DynamicsTask = load_task(
             mbrl.task_model, env, device, sensor_noise=mbrl.sensor_noise, **task_kwargs
         )
@@ -650,9 +653,47 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
     # ------------------------------------------------------------ schedule
     def _lr_factor(self) -> float:
         mbrl = self.config.mbrl
-        p = min(1.0, self._iteration / max(1, mbrl.lr_cosine_iters))
+        start = mbrl.lr_cosine_start_iter
+        end = mbrl.lr_cosine_iters
+        p = min(1.0, max(0.0, (self._iteration - start) / max(1, end - start)))
         return mbrl.lr_final_ratio + (1 - mbrl.lr_final_ratio) * 0.5 * (
             1 + math.cos(math.pi * p)
+        )
+
+    def _reset_fail_share_at(self, iteration: int, initial: float) -> float:
+        mbrl = self.config.mbrl
+        assert mbrl.reset_fail_final_share is not None
+        start = mbrl.reset_fail_start_iter
+        end = mbrl.reset_fail_end_iter
+        p = min(1.0, max(0.0, (iteration - start) / max(1, end - start)))
+        return initial + p * (float(mbrl.reset_fail_final_share) - initial)
+
+    def _init_reset_fail_schedule(self) -> None:
+        mbrl = self.config.mbrl
+        if mbrl.reset_fail_final_share is None:
+            return
+        sampler = getattr(self._isaac, "g1_reset_sampler", None)
+        if sampler is None or not hasattr(sampler, "enable_live_fail_share"):
+            msg = "mbrl.reset_fail_final_share requires an env with G1ResetSampler."
+            raise ValueError(msg)
+        initial = float(sampler.fail_share)
+        final = float(mbrl.reset_fail_final_share)
+        if initial <= 0.0 or not 0.0 <= final <= initial < 1.0:
+            msg = (
+                "mbrl.reset_fail_final_share requires 0 <= final <= initial < 1 with "
+                f"initial > 0, got initial={initial}, final={final}."
+            )
+            raise ValueError(msg)
+        sampler.enable_live_fail_share()
+        sampler.set_live_fail_share(self._reset_fail_share_at(self._iteration, initial))
+
+    def _update_reset_fail_share(self) -> None:
+        mbrl = self.config.mbrl
+        if mbrl.reset_fail_final_share is None:
+            return
+        sampler = self._isaac.g1_reset_sampler
+        sampler.set_live_fail_share(
+            self._reset_fail_share_at(self._iteration, float(sampler.fail_share))
         )
 
     def _set_lrs(self) -> None:
@@ -1565,6 +1606,7 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
         self.ensure_replay()
         total_frames = int(self.config.collector.total_frames)
         self.log.info("MBRL task: %s", t.describe())
+        self._init_reset_fail_schedule()
         obs, _ = self._isaac.reset()
         self._frames_processed = self._resume_frame_offset
         metrics: dict[str, list] = defaultdict(list)
@@ -1581,6 +1623,7 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
             if mbrl.eprobe_share > 0:
                 self._start_eprobe()
             while True:
+                self._update_reset_fail_share()
                 if self._eprobe is not None:
                     # NDM Gym's ``probe.tick(it, ...)``: before this iteration's collection.
                     self._eprobe.tick(self._iteration, self._deployed_payload)

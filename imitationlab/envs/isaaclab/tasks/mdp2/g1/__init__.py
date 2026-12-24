@@ -314,6 +314,7 @@ class _G1TrackingMixin:
             num_envs=n,
             discount=cfg.reset_discount,
             fail_share=cfg.reset_fail_share,
+            soft_mode=cfg.reset_soft_mode,
         )
         excluded = resolve_excluded_ranks(
             self._g1_motion_names, cfg.reset_exclude_names_file or ""

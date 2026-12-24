@@ -680,3 +680,25 @@ def test_shared_reference_frame_matches_independent_live_reads():
     actual, shared = mdp.reward(*reward_args, ref=ref)
     assert torch.equal(actual, expected)
     assert all(torch.equal(parts[k], shared[k]) for k in parts)
+
+
+def test_dynamics_phys_input_pd_appends_29d_pd_error():
+    lib = bank((5,))
+    base_t = task(lib)
+    base_t.isaac_env.g1_action_scale = torch.full((29,), 0.25)
+    pd_t = G1TrackingTask(base_t.isaac_env, "cpu", dynamics_phys_input="pd")
+    assert pd_t.dynamics_input_dim == base_t.dynamics_input_dim + 29
+    state = lib.ref_state(torch.tensor([0]), torch.tensor([1]))
+    action = torch.randn(1, 29) * 0.2
+    xi = torch.zeros(1, 33)
+    xi[:, 1:30] = 0.005
+    base_in = base_t.dynamics_input(state, action, xi)
+    pd_in = pd_t.dynamics_input(state, action, xi)
+    assert pd_in.shape == (1, base_t.dynamics_input_dim + 29)
+    assert torch.equal(pd_in[:, : base_t.dynamics_input_dim], base_in)
+    expected_err = (
+        pd_t.default_q + action * pd_t._dyn_action_scale + xi[:, 1:30] - state[:, 13:42]
+    )
+    torch.testing.assert_close(pd_in[:, -29:], expected_err)
+    with pytest.raises(ValueError, match="dynamics_phys_input"):
+        G1TrackingTask(base_t.isaac_env, "cpu", dynamics_phys_input="legs")

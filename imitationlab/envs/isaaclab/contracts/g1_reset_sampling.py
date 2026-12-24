@@ -72,6 +72,7 @@ class G1ResetSampler:
         discount: float = 0.99,
         generator: torch.Generator | None = None,
         fail_share: float = 0.0,
+        soft_mode: str = "raw",
     ) -> None:
         if lengths.ndim != 1 or lengths.numel() == 0:
             raise ValueError("lengths must be a non-empty one-dimensional tensor.")
@@ -89,6 +90,11 @@ class G1ResetSampler:
             raise ValueError("discount must lie strictly between zero and one.")
         if not 0.0 <= float(fail_share) < 1.0:
             raise ValueError("fail_share must lie in [0, 1).")
+        soft_mode = str(soft_mode)
+        if soft_mode not in ("raw", "floor", "uniform"):
+            raise ValueError(
+                f"soft_mode must be one of ('raw', 'floor', 'uniform'), got {soft_mode!r}."
+            )
 
         self.lengths = lengths.to(dtype=torch.long)
         self.trajectory_lengths = self.lengths
@@ -98,6 +104,7 @@ class G1ResetSampler:
         self.generator = generator
         self.G_max = MAX_STEP_REWARD / (1.0 - self.discount)
         self.fail_share = float(fail_share)
+        self.soft_mode = soft_mode
 
         counts = (self.lengths + BIN_FRAMES - 1) // BIN_FRAMES
         self.bin_offsets = torch.cumsum(counts, 0) - counts
@@ -117,6 +124,7 @@ class G1ResetSampler:
         self.bins = torch.stack((self.bin_rank, self.bin_start, self.bin_end), -1)
         self.bin_G = torch.zeros(self.num_bins, device=self.device)
         self.bin_w_avg = torch.full_like(self.bin_G, 1.0 / self.num_bins)
+        self._bin_uniform = self.bin_w_avg.clone()
 
         self.start_bin = torch.full(
             (self.num_envs,), -1, device=self.device, dtype=torch.long
@@ -137,6 +145,8 @@ class G1ResetSampler:
         #: The evaluation-guided focus (``enable_focus``); None while off.
         self.focus_q: Tensor | None = None
         self.focus_share: Tensor | None = None
+        #: Scheduled failure share (``enable_live_fail_share``); None keeps static ``fail_share``.
+        self.live_fail_share: Tensor | None = None
         #: Bins that may be drawn (``exclude``); None while every bin may.
         self.bin_keep: Tensor | None = None
 
@@ -165,7 +175,10 @@ class G1ResetSampler:
         self.bin_w_avg.copy_(self._bin_uniform)
 
     def _soft(self) -> Tensor:
-        logits = -25.0 * self.bin_G / self.G_max
+        if self.soft_mode == "uniform":
+            return self._bin_uniform
+        scores = self.bin_G.clamp_min(0.0) if self.soft_mode == "floor" else self.bin_G
+        logits = -25.0 * scores / self.G_max
         if self.bin_keep is not None:
             logits = logits.masked_fill(~self.bin_keep, float("-inf"))
         return torch.softmax(logits, dim=0)
@@ -260,6 +273,33 @@ class G1ResetSampler:
         if self.fail_share > 0.0 and "bin_fail" in state:
             self.bin_fail.copy_(state["bin_fail"])
 
+    def enable_live_fail_share(self) -> None:
+        """Hold ``fail_share`` in a fixed device scalar for CUDA-graph-safe scheduling.
+
+        Call before any CUDA-graph capture; ``set_live_fail_share`` then writes the
+        scalar in place so captured resets observe the updated share without recapture.
+        """
+        if self.fail_share <= 0.0:
+            raise RuntimeError(
+                "enable_live_fail_share requires a positive initial fail_share."
+            )
+        if self.live_fail_share is not None:
+            return
+        self.live_fail_share = torch.tensor(
+            self.fail_share, dtype=torch.float32, device=self.device
+        )
+
+    def set_live_fail_share(self, share: float) -> None:
+        """Update the device-resident failure share in place (zero host sync)."""
+        if self.live_fail_share is None:
+            raise RuntimeError(
+                "set_live_fail_share needs enable_live_fail_share first."
+            )
+        s = float(share)
+        if not 0.0 <= s < 1.0:
+            raise ValueError(f"live fail_share must lie in [0, 1), got {share}.")
+        self.live_fail_share.fill_(s)
+
     def _mix_failures(self, probs: Tensor) -> Tensor:
         """Move ``fail_share`` of ``probs`` to the bins before recent failures.
 
@@ -270,7 +310,11 @@ class G1ResetSampler:
             0, self.bin_prev, self.bin_fail
         )
         fail = fail / fail.sum().clamp_min(1e-6)
-        share = self.fail_share
+        share = (
+            self.live_fail_share
+            if self.live_fail_share is not None
+            else self.fail_share
+        )
         return (1 - share) * probs + share * torch.where(fail.sum() > 0, fail, probs)
 
     def sampling_probabilities(self) -> Tensor:

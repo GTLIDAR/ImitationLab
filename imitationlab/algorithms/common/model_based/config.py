@@ -150,6 +150,9 @@ class ModelBasedConfig:
     increment layout and the state error are unchanged. Needs a task with
     ``structured_targets`` (the G1 task) and the MLP model. Real-window actors infer
     their fixed model residuals in these same semi-implicit coordinates."""
+    dynamics_phys_input: str = "none"
+    """Optional physics-grounded features appended to ``dynamics_input``:
+    ``none`` (baseline) or ``pd`` (29-D PD error ``q_target - q``)."""
     dynamics_mirror: float = 0.0
     """Share of every dynamics-model batch replaced by its left-right mirror image (NDM
     Gym's ``--wm_mirror``, from BlinkMimic): the first int(``dynamics_batch_size`` x share)
@@ -335,8 +338,15 @@ class ModelBasedConfig:
     fused_adam: bool = False
     """Fused Adam kernels for every optimizer: one launch per step. Changes
     rounding, so a resumed run must match its checkpoint."""
+    lr_cosine_start_iter: int = 0
     lr_cosine_iters: int = 250_000
     lr_final_ratio: float = 0.03
+    reset_fail_start_iter: int = 0
+    """Iteration where scheduled ``reset_fail_share`` linear decay begins."""
+    reset_fail_end_iter: int = 0
+    """Iteration where scheduled ``reset_fail_share`` reaches ``reset_fail_final_share``."""
+    reset_fail_final_share: float | None = None
+    """Optional late target for ``env.reset_fail_share`` (CUDA-graph-safe device scalar)."""
     bf16: bool = True
     """bf16 autocast for the MLP matmuls (integration, FK, reward stay fp32)."""
     compile: bool = False
@@ -562,6 +572,7 @@ def supports_mlx_ac(mbrl, device):
         and mbrl.actor_arch == "flat"
         and mbrl.dynamics_structured
         and mbrl.dynamics_model == "mlp"
+        and str(mbrl.dynamics_phys_input) == "none"
         and not mbrl.no_sync
         and not mbrl.update_graphs
     )
@@ -578,6 +589,48 @@ def validate_options(config: ModelBasedTrainerConfig, task: Any) -> None:
     if not 0.0 <= mbrl.actor_ema < 1.0:
         msg = f"mbrl.actor_ema must be in [0, 1), got {mbrl.actor_ema}."
         raise ValueError(msg)
+    if str(mbrl.dynamics_phys_input) not in ("none", "pd"):
+        msg = f"mbrl.dynamics_phys_input must be one of ('none', 'pd'), got {mbrl.dynamics_phys_input!r}."
+        raise ValueError(msg)
+    if str(mbrl.dynamics_phys_input) == "pd":
+        if mbrl.dynamics_model != "mlp":
+            msg = "mbrl.dynamics_phys_input='pd' requires mbrl.dynamics_model='mlp'."
+            raise ValueError(msg)
+        if mbrl.dynamics_update_backend != "torch" or mbrl.ac_update_backend != "torch":
+            msg = "mbrl.dynamics_phys_input='pd' requires torch dynamics and actor-critic update backends."
+            raise ValueError(msg)
+    if (
+        mbrl.lr_cosine_start_iter < 0
+        or mbrl.lr_cosine_start_iter >= mbrl.lr_cosine_iters
+    ):
+        msg = (
+            "mbrl.lr_cosine_start_iter must satisfy 0 <= start < lr_cosine_iters, "
+            f"got start={mbrl.lr_cosine_start_iter}, end={mbrl.lr_cosine_iters}."
+        )
+        raise ValueError(msg)
+    if not 0.0 <= mbrl.lr_final_ratio <= 1.0:
+        msg = f"mbrl.lr_final_ratio must lie in [0, 1], got {mbrl.lr_final_ratio}."
+        raise ValueError(msg)
+    if mbrl.reset_fail_final_share is None:
+        if mbrl.reset_fail_start_iter != 0 or mbrl.reset_fail_end_iter != 0:
+            msg = "mbrl.reset_fail_start_iter/end_iter require mbrl.reset_fail_final_share."
+            raise ValueError(msg)
+    else:
+        if not 0.0 <= mbrl.reset_fail_final_share < 1.0:
+            msg = (
+                "mbrl.reset_fail_final_share must lie in [0, 1), "
+                f"got {mbrl.reset_fail_final_share}."
+            )
+            raise ValueError(msg)
+        if (
+            mbrl.reset_fail_start_iter < 0
+            or mbrl.reset_fail_end_iter <= mbrl.reset_fail_start_iter
+        ):
+            msg = (
+                "mbrl.reset_fail_start_iter/end_iter must satisfy 0 <= start < end, "
+                f"got start={mbrl.reset_fail_start_iter}, end={mbrl.reset_fail_end_iter}."
+            )
+            raise ValueError(msg)
     if mbrl.ckpt_light and int(config.save_interval) <= 0:
         msg = "mbrl.ckpt_light changes the periodic checkpoints; set save_interval, or there are none."
         raise ValueError(msg)

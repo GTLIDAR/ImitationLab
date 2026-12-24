@@ -184,6 +184,19 @@ def _imitation_env_with_cfg(env: object) -> object:
     raise TypeError("no wrapped environment exposes cfg.expert_macro_anchor_mode")
 
 
+def _generate_wandb_run_id() -> str:
+    """Allocate a W&B-compatible run ID across wandb versions."""
+    generate_id = getattr(getattr(wandb, "util", None), "generate_id", None)
+    if callable(generate_id):
+        return str(generate_id())
+    try:
+        from wandb.sdk.lib import runid
+
+        return str(runid.generate_id())
+    except Exception:
+        return uuid.uuid4().hex[:8]
+
+
 def _enable_wandb_video_sync(agent: object, *, video_folder: str, base_dir: str):
     """Enable WandB video sync and return a callable that logs newly completed videos."""
     logger_obj = getattr(agent, "logger", None)
@@ -476,7 +489,7 @@ def train(
         # A project identifies a collection of runs and is not unique; the run
         # ID is the collision-proof component needed when concurrent jobs begin
         # within the same second.
-        wandb_run_id = os.environ.get("WANDB_RUN_ID") or wandb.util.generate_id()
+        wandb_run_id = os.environ.get("WANDB_RUN_ID") or _generate_wandb_run_id()
         os.environ.setdefault("WANDB_RUN_ID", wandb_run_id)
         run_suffix = f"wandb-{wandb_run_id}"
     else:

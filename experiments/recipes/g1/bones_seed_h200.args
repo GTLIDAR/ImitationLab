@@ -1,0 +1,35 @@
+# Optimized single-H200 BONES-SEED preset (SuperMimic explicit, self-collision on).
+# Exact 60-minute launch command:
+#   imitationlab train --policy supermimic --interface explicit --hardware xlarge \
+#     --data <packed_bones_seed_bank> --max-train-seconds 3600 \
+#     --args-file experiments/recipes/g1/bones_seed_h200.args
+# Note: imitation-g1-v1 now defaults to self-collision enabled; pass
+# `env.self_collision_enabled=false` when evaluating older checkpoints trained without self-collision.
+env.self_collision_enabled=true
+env.reset_soft_mode=uniform
+env.reset_fail_share=0.30
+env.reset_discount=0.99
+env.reset_noise=true
+env.randomize_context=true
+env.persist_reset_stats=true
+env.reset_exclude_names_file=experiments/recipes/g1/bones_seed_union_exclude.txt
+
+agent.mbrl.critic_hidden=[512,256]
+agent.mbrl.critic_epochs=2
+agent.mbrl.critic_minibatches=2
+agent.mbrl.critic_lr=0.0008
+
+agent.mbrl.dynamics_phys_input=pd
+agent.mbrl.dynamics_lr=0.0006
+agent.mbrl.actor_lr=0.0004
+agent.mbrl.actor_lr_mult=6.0
+agent.mbrl.actor_ema=0.985
+agent.mbrl.action_noise_std=0.10
+
+agent.mbrl.lr_cosine_start_iter=5000
+agent.mbrl.lr_cosine_iters=9200
+agent.mbrl.lr_final_ratio=0.10
+
+agent.mbrl.reset_fail_start_iter=4600
+agent.mbrl.reset_fail_end_iter=7600
+agent.mbrl.reset_fail_final_share=0.05
