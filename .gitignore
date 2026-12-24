@@ -3,6 +3,7 @@
 /dist/
 **/*.so
 **/*.log*
+MUJOCO_LOG.TXT
 
 # Python
 .DS_Store
