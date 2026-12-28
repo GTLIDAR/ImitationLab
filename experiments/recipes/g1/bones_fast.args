@@ -1,0 +1,20 @@
+# Apply after bones_5min_dr.args on G1.
+env.reset_fail_early_share=0.5
+agent.mbrl.actor_hidden=[2048,1024,512,256]
+agent.mbrl.dynamics_hidden=[1024,1024,1024]
+agent.mbrl.imagine_batch=2048
+agent.mbrl.horizon=32
+agent.mbrl.actor_lr_decay_return=null
+agent.mbrl.actor_lr_decay_by=1200
+agent.mbrl.lr_cosine_start_iter=3280
+agent.mbrl.lr_cosine_iters=5540
+agent.mbrl.lr_final_ratio=0.2
+agent.mbrl.actor_ema=0.995
+agent.mbrl.actor_ema_extra=[0.997]
+agent.mbrl.actor_lr=0.00045
+agent.mbrl.actor_lr_mult=5.333333
+agent.mbrl.tracking_batch_steps=8
+agent.mbrl.dynamics_fused_feet=true
+agent.mbrl.actor_parity=true
+agent.mbrl.replay_risk_share=0.0625
+agent.mbrl.dynamics_lr=0.000925

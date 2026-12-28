@@ -243,8 +243,11 @@ class _NvidiaNamespaceFinder(importlib.abc.MetaPathFinder):
         )
 
 
+_SUPPORTED_CU130_TORCH_VERSIONS = ("2.12.0", "2.14.1", "2.16.0")
+
+
 def verify_cu130_torch(site_packages: Path) -> Any:
-    """Import Torch before Kit startup and verify the immutable CU130 package."""
+    """Import Torch before Kit startup and verify the immutable CUDA 13.x package."""
     import torch
 
     torch_file = Path(torch.__file__).resolve()
@@ -256,13 +259,13 @@ def verify_cu130_torch(site_packages: Path) -> Any:
         raise RuntimeError(
             f"Torch resolved from {torch_file}, expected the CU130 runtime under {expected_root}."
         )
-    if torch.__version__.split("+", 1)[0] != "2.12.0":
+    if torch.__version__.split("+", 1)[0] not in _SUPPORTED_CU130_TORCH_VERSIONS:
         raise RuntimeError(
-            f"Expected PyTorch 2.12.0, found {torch.__version__} at {torch_file}."
+            f"Expected PyTorch in {_SUPPORTED_CU130_TORCH_VERSIONS}, found {torch.__version__} at {torch_file}."
         )
-    if torch.version.cuda != "13.0":
+    if not (torch.version.cuda or "").startswith("13."):
         raise RuntimeError(
-            f"Expected torch.version.cuda == '13.0', found {torch.version.cuda!r}."
+            f"Expected CUDA 13.x torch build, found {torch.version.cuda!r}."
         )
     print(
         "[INFO] Verified CU130 bridge: "

@@ -244,17 +244,14 @@ def push(
         print("[DRY RUN] nothing uploaded")
         return {"card": card, "files": files, "bytes": total}
 
-    # Keep large transfers on the existing non-Xet path by default.
-    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
-    from huggingface_hub import HfApi, upload_large_folder
+    from huggingface_hub import HfApi
 
-    _ensure_repo(HfApi(), repo_id, private=private)
+    api = HfApi()
+    _ensure_repo(api, repo_id, private=private)
     (source_dir / CARD_NAME).write_text(card, encoding="utf-8")
-    # upload_large_folder resumes from <folder>/.cache/huggingface and can skip
-    # files after the repo is recreated; verify_remote catches that case.
-    upload_large_folder(
-        folder_path=str(source_dir), repo_id=repo_id, repo_type="dataset"
-    )
+    # upload_folder batches large folders into several commits, and rerunning it
+    # after an interruption skips what already landed.
+    api.upload_folder(folder_path=str(source_dir), repo_id=repo_id, repo_type="dataset")
     verify_remote(repo_id, source_dir)
     print(f"[PASS] pushed {total / 1e9:.1f} GB to {repo_id}")
     return {"card": card, "files": files, "bytes": total}
@@ -284,8 +281,7 @@ def verify_remote(repo_id: str, source_dir: Path) -> None:
         raise RuntimeError(
             f"Upload to {repo_id} did not land: "
             + "; ".join(problems)
-            + f". If the repo was recreated, delete {source_dir / '.cache'} so "
-            "upload_large_folder re-hashes instead of resuming."
+            + ". Run the push again."
         )
 
 

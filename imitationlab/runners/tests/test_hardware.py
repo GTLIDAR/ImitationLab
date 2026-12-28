@@ -67,7 +67,7 @@ def test_free_memory_and_host_limits_change_selection():
     assert choose_plan(pc(16), BONES, profile="xlarge").errors
 
 
-def test_ppo_full_rollouts_need_more_headroom_than_world_model_training():
+def test_ppo_full_rollouts_need_more_headroom_than_model_based_training():
     assert choose_plan(pc(20), BONES, policy="supermimic").profile == "standard"
     ppo = choose_plan(pc(20), BONES, policy="ppo")
     assert ppo.profile == "small"
@@ -84,7 +84,7 @@ def test_h100_latent_learners_use_measured_profile_with_manual_escape(
     hardware = replace(pc(80, ram=128, free=79), gpu_name="NVIDIA H100 80GB HBM3")
     plan = choose_plan(hardware, bank, policy=policy, interface=interface)
     assert not plan.errors and plan.profile == "standard"
-    assert "agent.wm.imagine_batch=2048" in plan.overrides
+    assert "agent.mbrl.imagine_batch=2048" in plan.overrides
     manual = choose_plan(
         hardware, bank, policy=policy, interface=interface, profile="large"
     )
@@ -129,13 +129,15 @@ def test_h100_measured_cap_does_not_change_other_workloads():
 def test_all_combinations_only_change_execution_sizes(policy, interface, bank):
     plan = choose_plan(pc(), bank, policy=policy, interface=interface)
     assert not plan.errors
-    assert ("agent.wm.imagine_batch=" in " ".join(plan.overrides)) == (policy != "ppo")
+    assert ("agent.mbrl.imagine_batch=" in " ".join(plan.overrides)) == (
+        policy != "ppo"
+    )
     assert all(
         value.startswith(
             (
                 "env.library_",
-                "agent.wm.imagine_batch=",
-                "agent.wm.wm_batch_size=",
+                "agent.mbrl.imagine_batch=",
+                "agent.mbrl.dynamics_batch_size=",
                 "--num-envs",
             )
         )
@@ -191,7 +193,7 @@ def test_auto_is_default_and_caller_args_file_wins(tmp_path, capsys, monkeypatch
     bank = bank_at(tmp_path)
     user_args = tmp_path / "user.args"
     user_args.write_text(
-        "--num-envs 32\nagent.wm.imagine_batch=16\nenv.library_host_mapped=true\n"
+        "--num-envs 32\nagent.mbrl.imagine_batch=16\nenv.library_host_mapped=true\n"
     )
     main(
         [
@@ -208,9 +210,9 @@ def test_auto_is_default_and_caller_args_file_wins(tmp_path, capsys, monkeypatch
     argv = expand_args_files(shlex.split(capsys.readouterr().out), environ={})
     values = dict(x.split("=", 1) for x in argv if "=" in x)
     assert flag_value(argv, "--num-envs") == "32"
-    assert values["agent.wm.imagine_batch"] == "16"
+    assert values["agent.mbrl.imagine_batch"] == "16"
     assert values["env.library_host_mapped"] == "true"
-    assert "agent.wm.wm_batch_size=2048" in argv
+    assert "agent.mbrl.dynamics_batch_size=2048" in argv
     assert "env.step_mode=graph" in argv
 
 
@@ -299,7 +301,7 @@ def test_saved_selection_rejects_workload_or_memory_changes(tmp_path, monkeypatc
         == 100
     )
     with pytest.raises(ValueError, match="does not match"):
-        tuning.load_selection(path, plan, argv + ["agent.wm.horizon=5"], None)
+        tuning.load_selection(path, plan, argv + ["agent.mbrl.horizon=5"], None)
     low_memory = choose_plan(replace(pc(), vram_free=7 * GIB), plan.bank)
     with pytest.raises(ValueError, match="Available memory"):
         tuning.load_selection(path, low_memory, argv, None)
@@ -343,7 +345,7 @@ def test_tune_records_failures_and_only_selects_verified_runs(tmp_path, monkeypa
     def trial(command, env, log, timeout):
         assert "--max-train-seconds" not in command
         assert "--max-train-seconds" not in command
-        assert "agent.wm.wm_warmup_iters=0" in command
+        assert "agent.mbrl.dynamics_warmup_iters=0" in command
         assert "agent.save_interval=1000000000000" in command
         profile = flag_value(command, "--hardware")
         log.write_text("simulated subprocess output")

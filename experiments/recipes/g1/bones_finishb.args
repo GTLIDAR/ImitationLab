@@ -1,0 +1,9 @@
+# Applied after bones_cool265. The primary training EMA stays at .995.
+# Export the .992 average, selected from the same training checkpoint.
+agent.mbrl.short_horizon_iters=2200
+env.reset_shoulder_guard=true
+agent.mbrl.leg_clearance_margin=0.03
+agent.mbrl.actor_ema_extra=[0.992,0.99]
+agent.mbrl.dynamics_batches_per_iter=2
+agent.mbrl.dynamics_huber_delta=2.0
+agent.mbrl.critic_hl_gauss=true

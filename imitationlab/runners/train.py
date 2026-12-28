@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
-import os
+from contextlib import ExitStack
 import sys
 from pathlib import Path
 
@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 ALGORITHMS = (
     "PPO",
-    "WMBPTT",
+    "MBRL",
 )
 
 
@@ -197,12 +197,8 @@ def run(argv: list[str] | None = None, *, require_running_kit: bool = False) -> 
 
     _emulate_gpu()
 
-    # Task registration is intentionally after the optional Kit-first bootstrap.
     import imitationlab.envs.isaaclab.tasks  # noqa: F401
     import isaaclab_tasks  # noqa: F401
-    from isaaclab.app import launch_simulation
-    from isaaclab.utils import has_kit
-    from imitationlab.runners.launch_compat import needs_kit as config_needs_kit
     from isaaclab_tasks.utils import resolve_task_config
 
     args_cli.agent = resolve_agent_cfg_entry_point(
@@ -213,40 +209,22 @@ def run(argv: list[str] | None = None, *, require_running_kit: bool = False) -> 
     # merge as a plain attribute and then read by nobody.
     assert_no_unknown_config_keys(agent_cfg)
     assert_no_unknown_config_keys(env_cfg, prefix="env")
-    needs_kit = config_needs_kit(env_cfg, args_cli)
     _validate_newton_robot_asset(env_cfg)
+    if require_running_kit:
+        # Only the legacy PhysX wrapper runs under Isaac Sim.
+        from isaaclab.utils import has_kit
 
-    if strict_kitless:
-        if needs_kit or not config_contains_type_name(env_cfg, "NewtonCfg"):
-            raise RuntimeError(
-                "--assert-kitless requires a resolved NewtonCfg with no Kit cameras or Kit visualizer. "
-                "Pass physics=newton_mjwarp and a kit-less renderer."
-            )
-        assert_kit_not_loaded()
-        print(
-            "[INFO] Strict kit-less Newton runtime validated before simulation startup."
-        )
-
-    if require_running_kit and not has_kit():
-        raise RuntimeError(
-            "The PhysX bootstrap did not start SimulationApp before ImitationLab configuration loading."
-        )
-    if os.environ.get("ISAACLAB_SPLIT_RUNTIME") == "1" and needs_kit and not has_kit():
-        raise RuntimeError(
-            "The split runtime requires PhysX to start through imitationlab.runners.train_physx "
-            "with /isaac-sim/python.sh."
-        )
+        if not has_kit():
+            raise RuntimeError("The PhysX bootstrap did not start SimulationApp.")
 
     from imitationlab.runners.distributed.runtime import configure_runtime
 
-    if getattr(args_cli, "distributed", False) and needs_kit:
-        raise ValueError("Distributed qualification currently requires kit-less Newton")
     configure_runtime(args_cli, env_cfg, agent_cfg)
     try:
-        with launch_simulation(env_cfg, args_cli):
+        with ExitStack() as stack:
             from imitationlab.runners.train_impl import train
 
-            train(env_cfg, agent_cfg, args_cli)
+            train(env_cfg, agent_cfg, args_cli, stack)
     finally:
         if getattr(args_cli, "distributed", False):
             import torch.distributed as dist

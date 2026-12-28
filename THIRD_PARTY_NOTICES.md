@@ -2,7 +2,7 @@
 
 ## NDM Gym, BlinkMimic and InstantTrack
 
-The G1 execution and world-model optimizations port code from
+The G1 execution and model-based RL optimizations port code from
 [NDM Gym](https://github.com/Frank-ZY-Dou/ndm-gym) @ `05ea9f3`, which ports it
 from [BlinkMimic](https://github.com/fuyichen0725/blinkmimic) @ `d264658`, itself
 derived from [InstantTrack](https://github.com/Huy-Quang-Dao/instantTrack). All
@@ -20,9 +20,9 @@ learners preserve their upstream notices in `imitationlab/algorithms/THIRD_PARTY
 | `imitationlab/envs/isaaclab/task_model/g1_math.py` (`G1MDP.reward`'s `contact`) and `g1_task.py` (`reward_and_termination`) | `reward(..., contact=...)` in `ndm_gym/tasks/tracking.py`, `SuperMimic._reward_term` in `ndm_gym/algos/supermimic.py` |
 | `imitationlab/envs/isaaclab/contracts/g1_reset_sampling.py` (`fail_share`) | `previous_bins`, `bin_ema` and `mix_failures` in `ndm_gym/sim/rigid/reset_stats.py`; the update order in `ndm_gym/sim/rigid/isaaclab_mjwarp.py` |
 | `imitationlab/envs/isaaclab/contracts/g1_reset_sampling.py` (`*_masked`) | `bin_ema_w` in `ndm_gym/sim/rigid/reset_stats.py`; the gated `sample_frames(N, gate)` in `ndm_gym/sim/rigid/isaaclab_mjwarp.py` |
-| `imitationlab/envs/isaaclab/envs/graph_step/g1.py` | `reset_masked` (all-environment draws, masked writes) in `ndm_gym/sim/rigid/isaaclab_mjwarp.py` |
+| `imitationlab/envs/isaaclab/tasks/locomotion/mdp/commands/motion_reference.py` | `reset_masked` (all-environment draws, masked writes) in `ndm_gym/sim/rigid/isaaclab_mjwarp.py` |
 | `imitationlab/envs/isaaclab/contracts/g1_reset_sampling.py` (`enable_focus`, `set_focus`, `_mix_focus`) | `mix_focus` in `ndm_gym/sim/rigid/reset_stats.py`; `set_focus` and `use_static_focus` in `ndm_gym/sim/rigid/isaaclab_mjwarp.py` (`--eprobe_share`), from BlinkMimic |
-| `imitationlab/evaluation/world_model/g1_eval_probe.py` | `ndm_gym/algos/eprobe.py` (`probe_tiles`, `sweep_frames`, `next_bins`, `FailureFocus`, `ProbeSweep`, `EvalProbe`, `worker`; `--eprobe_*`), from BlinkMimic, on (rank, local frame) and this repository's bins |
+| `imitationlab/evaluation/dynamics/g1_eval_probe.py` | `ndm_gym/algos/eprobe.py` (`probe_tiles`, `sweep_frames`, `next_bins`, `FailureFocus`, `ProbeSweep`, `EvalProbe`, `worker`; `--eprobe_*`), from BlinkMimic, on (rank, local frame) and this repository's bins |
 | `imitationlab/evaluation/grouped_eval.py` (`grouped_rank_assignment`, `BlockPolicy`, `rollout`) | `evaluate_group` in `ndm_gym/evaluate.py` (`--group`, `--repeats`): the world layout `(m * repeats + r) * C + c` and each checkpoint's policy on its own block |
 | `imitationlab/evaluation/replica_readout.py` (`mean_of_repeats`) | `mean_of_repeats` in `ndm_gym/evaluate.py` |
 
@@ -60,15 +60,13 @@ accompanies the source and binary distributions:
 - `imitationlab/envs/isaaclab/envs/imitation_interface.py`
 - `imitationlab/envs/isaaclab/envs/torchrl_adapter.py`
 - `imitationlab/envs/isaaclab/tasks/__init__.py`
-- `imitationlab/envs/isaaclab/tasks/manager_based/__init__.py`
-- `imitationlab/envs/isaaclab/tasks/manager_based/imitation/_resolve.py`
-- `imitationlab/envs/isaaclab/tasks/manager_based/imitation/command_components.py`
-- `imitationlab/envs/isaaclab/tasks/manager_based/imitation/command_interface.py`
-- `imitationlab/envs/isaaclab/tasks/manager_based/imitation/config/g1/common/actions.py`
-- `imitationlab/envs/isaaclab/tasks/manager_based/imitation/config/g1/common/constants.py`
-- `imitationlab/envs/isaaclab/tasks/manager_based/imitation/mdp/commands/actor.py`
-- `imitationlab/envs/isaaclab/tasks/manager_based/imitation/mdp/commands/reference.py`
-- `imitationlab/envs/isaaclab/tasks/manager_based/imitation/motion_data.py`
+- `imitationlab/envs/isaaclab/tasks/locomotion/`
 - `imitationlab/evaluation/tests/test_backend_determinism.py`
 - `imitationlab/evaluation/validation/backend_determinism.py`
 - `imitationlab/runners/zero_agent.py`
+
+## MimicNow
+
+The G1 leg-clearance projection adapts MimicNow's self-collision and start-state
+code. The pretrained weights are unchanged. See the [source and modification
+notes](third_party/mimicnow/README.md) and [Apache License 2.0](third_party/mimicnow/LICENSE).

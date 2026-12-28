@@ -3,15 +3,16 @@
 Each fast path replaces host-side work on the control-step path (Python
 dispatch, host synchronizations, redundant copies) with code that produces the
 same tensors bit for bit: same values, dtypes, shapes, devices, and random-number
-consumption. ``IMITATIONLAB_ENV_COLLECT_FASTPATH`` selects them:
+consumption. ``ISAACLAB_IMITATION_COLLECT_FASTPATH`` selects them:
 
 - unset, empty, ``0`` or ``none``: the original code paths (the default);
 - ``1`` or ``all``: every fast path;
 - a comma-separated list of the names in :data:`FEATURES`: only those, for
   bisecting.
 
-The collection equivalence test runs ``0`` and ``1`` against one recorded
-physics trace and compares every rollout tensor. The value is read once, at
+The MDP2 environment has no switches of its own; the TorchRL adapter reads
+``spec_zero``, ``terminal_swap`` and ``read_done``. The other names are accepted
+and have no effect on the environment. The value is read once, at
 import, so set it before the process starts. :func:`describe` is the resolved
 state that entrypoints log and record.
 """
@@ -21,7 +22,7 @@ from __future__ import annotations
 import logging
 import os
 
-ENV_VAR = "IMITATIONLAB_ENV_COLLECT_FASTPATH"
+ENV_VAR = "ISAACLAB_IMITATION_COLLECT_FASTPATH"
 
 FEATURES: tuple[str, ...] = (
     # tracking_reward_points: cached offsets tensor instead of a per-step
@@ -32,7 +33,7 @@ FEATURES: tuple[str, ...] = (
     # Reset reference rows: one fused gather of the packed resident backing.
     "reset_gather",
     # Index-based, out-of-place terminal-observation swap (no mask gathers,
-    # no defensive observation copies). ImitationRLEnv only.
+    # no defensive observation copies). Envs with batched ``final_obs`` only.
     "terminal_swap",
     # Terminal observations: one gather instead of gather + clone.
     "terminal_gather",
@@ -95,7 +96,7 @@ def describe() -> dict[str, object]:
 if ENABLED:
     # Warning level so it reaches the job log without logging configuration.
     logging.getLogger(__name__).warning(
-        "Environment collection fast paths ON (%s=%r): %s",
+        "isaaclab_imitation collection fast paths ON (%s=%r): %s",
         ENV_VAR,
         os.environ.get(ENV_VAR, ""),
         ", ".join(describe()["enabled"]),

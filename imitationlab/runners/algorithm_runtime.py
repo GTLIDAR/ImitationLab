@@ -589,6 +589,8 @@ class AlgorithmRuntime(Checkpointing, TrainingMetrics, Learner[CfgT]):
             # reset_at_each_iter=False,
             # set_truncated=self.config.collector.set_truncated,
             no_cuda_sync=self.config.collector.no_cuda_sync,
+            # PPO installs InitTracker and recurrent primers itself.
+            auto_register_policy_transforms=False,
         )
         collector.set_seed(self.config.seed)
         return collector

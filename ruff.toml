@@ -13,3 +13,8 @@ extend-exclude = [
     # Untracked scratch space for debugging sessions.
     "scratchpad",
 ]
+
+[lint]
+# The rule set this repository is linted against. Newer ruff releases enable many
+# more rules by default.
+select = ["E4", "E7", "E9", "F"]

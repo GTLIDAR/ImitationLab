@@ -434,7 +434,6 @@ def _run(
         env = dict(
             os.environ,
             TERM=os.environ.get("TERM", "xterm"),
-            OMNI_KIT_ACCEPT_EULA="YES",
             PYTHONUNBUFFERED="1",
         )
         env["IMITATIONLAB_CALIBRATION"] = json.dumps(
@@ -468,7 +467,7 @@ def _run(
         if args.encoder:
             command += ["--encoder", str(args.encoder)]
         if args.policy != "ppo":
-            command += ["agent.wm.wm_warmup_iters=0"]
+            command += ["agent.mbrl.dynamics_warmup_iters=0"]
         print(
             f"Calibrating {name}: {args.warmup_iterations} warmup iterations, then {args.seconds:g} measured seconds. Log: {trial / 'train.log'}",
             flush=True,

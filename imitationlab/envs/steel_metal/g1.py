@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-from imitationlab.envs.isaaclab.contracts.g1_reset_sampling import G1ResetSampler
+from imitationlab.envs.isaaclab.motion.adaptive import AdaptiveResetSampler
 from imitationlab.envs.isaaclab.task_model.g1_math import (
     CONTROL_DT,
     G1MDP,
@@ -55,7 +55,7 @@ class SteelG1Env:
         self.g1_action_scale = self.physics.action_scale
         self.g1_mdp = G1MDP(library, self.g1_default_q)
         self.limits = soft_joint_limits(self.device)
-        self.g1_reset_sampler = G1ResetSampler(
+        self.g1_reset_sampler = AdaptiveResetSampler(
             library.length,
             num_envs=num_envs,
             discount=discount,
@@ -115,7 +115,7 @@ class SteelG1Env:
     def observation(self, ids=slice(None)):
         states = self.states[ids]
         return {
-            "wm": {
+            "state": {
                 "root_state": states[:, :, :13].flatten(1),
                 "joint_state": states[:, :, 13:].flatten(1),
                 "last_action": self.actions[ids].flatten(1),
@@ -134,7 +134,7 @@ class SteelG1Env:
     @torch.no_grad()
     def step_async(self, action):
         """Start the step; ``step_wait`` returns it. The solver runs meanwhile, so
-        a learner can update between the two (``wm.overlap_env_step``)."""
+        a learner can update between the two (``mbrl.overlap_env_step``)."""
         self.physics.begin_step(action, self.context[:, 1:30])
         self._action = action
 
@@ -191,10 +191,10 @@ class SteelG1Env:
         truncated &= ~failed
         return state, action, failed, reward, prop, terminated, truncated
 
-    def make_eval_probe(self, wm, run_dir):
+    def make_eval_probe(self, mbrl, run_dir):
         from imitationlab.envs.steel_metal.probe import SteelEvalProbe
 
-        return SteelEvalProbe(self, wm, run_dir)
+        return SteelEvalProbe(self, mbrl, run_dir)
 
     def close(self):
         self.physics.close()

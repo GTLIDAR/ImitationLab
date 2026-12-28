@@ -2,7 +2,7 @@
 
 import json
 import torch
-from imitationlab.algorithms.common.world_model.learner import deployed_policy
+from imitationlab.algorithms.common.model_based.learner import deployed_policy
 from imitationlab.envs.isaaclab.contracts.tracking_metrics import mpjpe_local_global
 from imitationlab.envs.steel_metal.g1 import SteelG1Env
 from imitationlab.runners.artifacts import file_sha256
@@ -32,7 +32,9 @@ def evaluate_checkpoint(library, bank, args, recorded_positions, checkpoint, ski
             sums = torch.zeros(args.num_envs, 2, device=args.device)
             steps = torch.zeros_like(env.ids)
             for _ in range(args.steps):
-                action = policy.module(*(obs["wm"][key[1]] for key in policy.in_keys))
+                action = policy.module(
+                    *(obs["state"][key[1]] for key in policy.in_keys)
+                )
                 obs, _, term, trunc, _ = env.step(action)
                 state = env.states[:, -1]
                 pos = env.physics.body_positions()

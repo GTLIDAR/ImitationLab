@@ -3,7 +3,43 @@
 Notable changes to ImitationLab are recorded in this file. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.2.1] - Unreleased
+
+### Changed
+
+- `imitation-g1-v1` now runs natively on the [Isaac Lab 3.1 MDP2 step](docs/g1-mdp2.md):
+  Warp terms, CUDA graph capture, multi-clip manifests and packed banks,
+  return-weighted resets, friction and torso center-of-mass randomization, and
+  the `explicit`, `fsq` and `spectral` interfaces.
+- **Breaking:** the model-based learners use plain model-based RL names, with no
+  aliases for the old ones. The algorithm is `MBRL`, its settings are
+  `agent.mbrl.*` with `dynamics_*` fields, the observation group is `state`, the
+  environment flag is `state_only_observations`, and the Steel Metal flags are
+  `--dynamics-backend`, `--dynamics-batch-size` and
+  `--dynamics-batches-per-iter`. The command space is `model_based`, and the
+  diagnostics live in `imitationlab.evaluation.dynamics`. Checkpoints and saved
+  run settings from earlier versions do not load.
+- `imitationlab pretrain` reads motion data directly and no longer builds an
+  environment.
+- The [standalone simulator](docs/provenance.md) uses Isaac Lab 3.1,
+  Newton 1.10.0.dev0, MuJoCo Warp 4.1 and Warp 1.20.1.
+- The [G1 finishB recipe](experiments/recipes/g1/README.md) adds physical
+  self-collision, bounded leg separation, a Huber dynamics loss, an HL-Gauss
+  critic, mirrored actor weights and selectable policy averages.
+- PyTorch 2.16.0 (CUDA 13.2), TorchRL 0.15.0 and TensorDict 0.16.0.
+- The reference-array `push` tool uploads with `HfApi.upload_folder`, as
+  `huggingface_hub` 2 removed `upload_large_folder`.
+
+### Removed
+
+- The manager-based G1 environment, its graph stepper, the expert data plane
+  and the manager MDP terms. Pretraining from Zarr caches, persisted replays
+  or custom trajectory selectors is no longer supported.
+- The latent and chunked actor-command settings, the causal planner and
+  command-publisher contracts, and the reference-selection and prefetch
+  qualification tools that depended on the removed environment.
+- The `env.robot_self_collisions` option. Use `env.self_collision_enabled`
+  to enable physical self-collision.
 
 ## [0.2.0] - 2026-12-04
 

@@ -59,21 +59,29 @@ cfg = {
         "trajectories": {
             "lafan1_csv": [
                 "/path/to/motions/walk1_subject1.csv",
-                {"path": "/path/to/motions/dance1_subject2.csv",
-                 "input_fps": 30, "frame_range": [1, 1200]},
-                {"name": "run_combo",
-                 "paths": ["/path/to/motions/run1_subject2.csv",
-                           "/path/to/motions/run2_subject1.csv"]},
+                {
+                    "path": "/path/to/motions/dance1_subject2.csv",
+                    "input_fps": 30,
+                    "frame_range": [1, 1200],
+                },
+                {
+                    "name": "run_combo",
+                    "paths": [
+                        "/path/to/motions/run1_subject2.csv",
+                        "/path/to/motions/run2_subject1.csv",
+                    ],
+                },
             ]
         }
     },
-    "joint_names": [...],   # CSV column order; defaults to joint_0, joint_1, ...
-    "input_fps": 30,        # default source rate for entries without input_fps
-    "control_freq": 50,     # output rate written to the store
+    "joint_names": [...],  # CSV column order; defaults to joint_0, joint_1, ...
+    "input_fps": 30,  # default source rate for entries without input_fps
+    "control_freq": 50,  # output rate written to the store
 }
-loader = Lafan1CsvLoader(cfg=cfg, build_zarr_dataset=True,
-                         zarr_path="/path/to/lafan1.zarr")
-print(loader.metadata)      # DatasetMeta: trajectory lengths, dt, joint names, keys
+loader = Lafan1CsvLoader(
+    cfg=cfg, build_zarr_dataset=True, zarr_path="/path/to/lafan1.zarr"
+)
+print(loader.metadata)  # DatasetMeta: trajectory lengths, dt, joint names, keys
 ```
 
 Each entry of `lafan1_csv` is a path, a `{"path": ..., "input_fps": ...,
@@ -98,7 +106,10 @@ loader wrote and steps one reference cursor per environment.
 ```python
 import torch
 
-from imitationlab.data_tools.common.trajectories import ParallelTrajectoryManager, ResetSchedule
+from imitationlab.data_tools.common.trajectories import (
+    ParallelTrajectoryManager,
+    ResetSchedule,
+)
 from imitationlab.data_tools.common.reset_sampling import StartFrameSampler
 from imitationlab.data_tools.common.replay import make_rb_from
 
@@ -106,7 +117,7 @@ rb, info = make_rb_from(
     "/path/to/lafan1.zarr",
     datasets="lafan1",
     keys=["qpos", "qvel", "joint_pos", "joint_vel", "root_pos", "root_quat"],
-    persist_dir="/path/to/lafan1_rb",   # optional memmap copy, reopened on later runs
+    persist_dir="/path/to/lafan1_rb",  # optional memmap copy, reopened on later runs
 )
 
 num_envs = 4096
@@ -114,7 +125,7 @@ manager = ParallelTrajectoryManager(
     rb=rb,
     traj_info=info,
     num_envs=num_envs,
-    reset_schedule=ResetSchedule.RANDOM,   # or SEQUENTIAL, ROUND_ROBIN, CUSTOM
+    reset_schedule=ResetSchedule.RANDOM,  # or SEQUENTIAL, ROUND_ROBIN, CUSTOM
     reference_joint_names=loader.metadata.joint_names,
     target_joint_names=robot_joint_names,  # the articulation's joint order
     reset_generator=torch.Generator().manual_seed(0),
@@ -122,11 +133,11 @@ manager = ParallelTrajectoryManager(
 start_frames = StartFrameSampler(manager.length, mode="uniform")
 
 env_ids = torch.arange(num_envs)
-manager.reset_envs(env_ids)                                     # pick trajectories
+manager.reset_envs(env_ids)  # pick trajectories
 steps = start_frames.sample_steps(manager.env_traj_rank[env_ids])
-manager.reset_envs(env_ids, steps=steps)                        # pick start frames
+manager.reset_envs(env_ids, steps=steps)  # pick start frames
 
-reference = manager.sample()      # TensorDict [num_envs] of the current frame
+reference = manager.sample()  # TensorDict [num_envs] of the current frame
 # ... step the simulation; manager.sample() advanced every cursor by one frame
 rank = manager.get_traj_rank("lafan1", "walk1_subject1", "trajectory_0")
 ```
@@ -169,7 +180,10 @@ and can be used standalone (`sample(count)` returns ranks and frames jointly)
 or as the `weight_fn` of `StartFrameSampler`.
 
 ```python
-from imitationlab.data_tools.common.reset_sampling import SonicAdaptiveResetSampler, StartFrameSampler
+from imitationlab.data_tools.common.reset_sampling import (
+    SonicAdaptiveResetSampler,
+    StartFrameSampler,
+)
 
 adaptive = SonicAdaptiveResetSampler(manager.length, bin_size=50)
 adaptive.record_visits(manager.env_traj_rank, manager.env_step)

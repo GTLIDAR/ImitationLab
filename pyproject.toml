@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "imitationlab"
-version = "0.2.0"
+version = "0.2.1"
 description = "Whole-body motion tracking for the Unitree G1 in Isaac Lab"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -71,5 +71,22 @@ namespaces = true
 "imitationlab.envs.isaaclab" = ["manifests/*.json", "assets/unitree/g1_description/LICENSE", "assets/unitree/g1_description/*.md", "assets/unitree/g1_description/*.urdf", "assets/unitree/g1_description/*.xml", "assets/unitree/g1_description/*.usd", "assets/unitree/g1_description/configuration/*", "assets/unitree/g1_description/meshes/*"]
 
 [tool.setuptools.data-files]
-"share/imitationlab/recipes/g1" = ["experiments/recipes/g1/packed.args", "experiments/recipes/g1/world_model.args", "experiments/recipes/g1/supermimic.args", "experiments/recipes/g1/ppo.args"]
+"share/imitationlab/mimicnow" = ["third_party/mimicnow/leg_gap_net.pt", "third_party/mimicnow/LICENSE", "third_party/mimicnow/README.md"]
+"share/imitationlab/recipes/g1" = [
+    "experiments/recipes/g1/bones_5min_dr.args",
+    "experiments/recipes/g1/bones_cool265.args",
+    "experiments/recipes/g1/bones_fast.args",
+    "experiments/recipes/g1/bones_finishb.args",
+    "experiments/recipes/g1/bones_recovery.args",
+    "experiments/recipes/g1/bones_short220.args",
+    "experiments/recipes/g1/bones_wide400a.args",
+    "experiments/recipes/g1/finishb.args",
+    "experiments/recipes/g1/model_based.args",
+    "experiments/recipes/g1/packed.args",
+    "experiments/recipes/g1/ppo.args",
+    "experiments/recipes/g1/supermimic.args",
+]
 "share/imitationlab/recipes/encoders" = ["experiments/recipes/encoders/g1.args", "experiments/recipes/encoders/fsq.args", "experiments/recipes/encoders/spectral.args"]
+
+[tool.pytest.ini_options]
+markers = ["gpu: tests requiring a CUDA GPU"]

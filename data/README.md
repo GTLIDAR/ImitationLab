@@ -34,12 +34,6 @@ Preparing a dataset takes three steps:
 A motion manifest is a JSON file that lists the clips of a dataset. Training
 accepts either a manifest or a packed bank; standard training uses a bank.
 
-**License.** Conversion replays motions in Isaac Sim, which requires accepting
-the
-[NVIDIA Omniverse License Agreement](https://docs.omniverse.nvidia.com/platform/latest/common/NVIDIA_Omniverse_License_Agreement.html).
-Kit asks on first use in a terminal; for scripts and background jobs, set
-`OMNI_KIT_ACCEPT_EULA=YES` after reading it.
-
 ## LAFAN1 G1
 
 The
@@ -90,7 +84,7 @@ pixi run --locked hf download bones-studio/seed \
 
 ### Convert
 
-Convert them with the staged pipeline. The `convert` stage runs Isaac Sim and
+Convert them with the staged pipeline. The `convert` stage runs standalone Isaac Lab and
 needs the same license acceptance as LAFAN1:
 
 ```bash

@@ -1,4 +1,4 @@
-"""Quaternion (w, x, y, z) helpers used by the G1 world-model state."""
+"""Quaternion (w, x, y, z) helpers used by the G1 dynamics state."""
 
 from __future__ import annotations
 

@@ -5,16 +5,16 @@ The equations follow ``zita-ch/supermimic_vibed`` commit ``0525a23`` (MIT).
 The environment and the imagined model share ``g1_math``; the live reward
 uses measured body states while the model obtains them by differentiable FK.
 
-``bind_structured`` (``wm.wm_structured``) takes the semi-implicit drift
-weight from the env's physics settings. ``mirror_window`` (``wm.wm_mirror``)
+``bind_structured`` (``mbrl.dynamics_structured``) takes the semi-implicit drift
+weight from the env's physics settings. ``mirror_window`` (``mbrl.dynamics_mirror``)
 mirrors replay windows left-right (``G1Mirror``).
-``reference_setpoint`` (``wm.actor_residual``) follows NDM Gym's
+``reference_setpoint`` (``mbrl.actor_residual``) follows NDM Gym's
 ``--sm_residual`` at ``05ea9f3`` (``reference_setpoints`` in
 ``ndm_gym/algos/common.py``, ``SuperMimic.setpoint``; MIT notices in
 ``third_party/licenses/ndm_gym.txt``), reading the reference from the goal.
-``perturb_start`` (``wm.imag_start_perturb``) follows ``perturb_start`` of
+``perturb_start`` (``mbrl.imag_start_perturb``) follows ``perturb_start`` of
 ``ndm_gym/algos/common.py`` (same notices). ``contact_reward`` and
-``ref_contact_fix`` (``wm.contact_reward``, ``wm.ref_contact_fix``) add
+``ref_contact_fix`` (``mbrl.contact_reward``, ``mbrl.ref_contact_fix``) add
 ``g1_contact``'s term to ``reward_and_termination``, the model's reward, as
 ``SuperMimic._reward_term`` of ``ndm_gym/algos/supermimic.py`` does.
 """
@@ -22,7 +22,8 @@ mirrors replay windows left-right (``G1Mirror``).
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from copy import copy
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,7 @@ from imitationlab.envs.isaaclab.task_model.g1_kinematics import (
     G1_ISAACLAB_JOINT_NAMES,
     matrix_to_rot6d,
     quat_wxyz_to_matrix,
+    root_tracking_errors,
 )
 from imitationlab.envs.isaaclab.task_model.g1_contact import FEET, reference_contact
 from imitationlab.envs.isaaclab.task_model.g1_math import (
@@ -43,10 +45,10 @@ from imitationlab.envs.isaaclab.task_model.g1_math import (
     unpack,
     CONTEXT_DIM,
     CONTROL_DT,
+    REWARD_STDS,
     GOAL_FRAME_DIM,
     GOAL_FRAME_JOINT_POS,
     PROPRIO_DIM,
-    REWARD_WEIGHTS,
     G1MDP,
     G1Mirror,
     G1ReferenceLibrary,
@@ -229,7 +231,7 @@ class FrozenSkillEncoder:
 
 
 def unwrap_isaac_env(env: Any) -> Any:
-    """The Isaac ``ImitationRLEnv`` under TorchRL / gym wrappers."""
+    """The Isaac Lab environment under TorchRL / gym wrappers."""
     stack, seen = [env], set()
     while stack:
         cur = stack.pop()
@@ -240,11 +242,11 @@ def unwrap_isaac_env(env: Any) -> Any:
             hasattr(cur, "trajectory_manager") and hasattr(cur, "reward_manager")
         ):
             return cur
-        for attr in ("base_env", "_env", "env", "unwrapped"):
+        for attr in ("base_env", "_env", "env", "unwrapped", "imitation_interface"):
             nxt = getattr(cur, attr, None)
             if nxt is not None:
                 stack.append(nxt)
-    raise RuntimeError("No Isaac ImitationRLEnv found under the given env.")
+    raise RuntimeError("No Isaac Lab G1 environment found under the given env.")
 
 
 class G1TrackingTask:
@@ -260,22 +262,20 @@ class G1TrackingTask:
     context_dim = CONTEXT_DIM
     increment_dim = INCREMENT_DIM
     history = 10
-    obs_group = "wm"
+    obs_group = "state"
     goal_depends_on_state = False  # the goal is a function of (rank, frame) alone
-    final_obs_is_post_step = True  # `G1RLEnv` publishes it before the reset
+    final_obs_is_post_step = True  # the env publishes it before the reset
     policy_in_keys: tuple[tuple[str, str], ...] = (
-        ("wm", "root_state"),
-        ("wm", "joint_state"),
-        ("wm", "last_action"),
-        ("wm", "reference_cursor"),
-        ("wm", "sim_context"),
-        ("wm", "proprio_history"),
+        ("state", "root_state"),
+        ("state", "joint_state"),
+        ("state", "last_action"),
+        ("state", "reference_cursor"),
+        ("state", "sim_context"),
+        ("state", "proprio_history"),
     )
     policy_obs_dim = 10 * PROPRIO_DIM + 10 * GOAL_FRAME_DIM
     critic_obs_dim = 71 + 29 + 14 * 3 + 3 + 6 + CONTEXT_DIM + 10 * GOAL_FRAME_DIM
-    wm_input_dim = 71 + 29 + CONTEXT_DIM
-    # The env's dt-scaled step reward at perfect tracking; normalizes returns.
-    max_step_reward = sum(w for w in REWARD_WEIGHTS.values() if w > 0) * CONTROL_DT
+    dynamics_input_dim = 71 + 29 + CONTEXT_DIM
     increment = staticmethod(increment)
     integrate = staticmethod(integrate)
     state_error = staticmethod(state_error)
@@ -293,6 +293,7 @@ class G1TrackingTask:
         termination_temperature: float = 0.02,
         contact_reward: float = 0.0,
         ref_contact_fix: bool = False,
+        _live_only: bool = False,
     ) -> None:
         if contact_reward < 0:
             raise ValueError(
@@ -323,6 +324,9 @@ class G1TrackingTask:
                 f"imitation-g1-v1 requires 50 Hz control, got step_dt={self.dt}."
             )
         self.sensor_noise = bool(sensor_noise)
+        self.imagine_sensor_noise = self.sensor_noise and bool(
+            getattr(getattr(self.isaac_env, "cfg", None), "observation_noise", True)
+        )
         self.goal_frames, self.goal_stride, self.goal_mode = 10, 1, "explicit"
         self.skill = None
         self.skill_anchor = "pelvis"
@@ -354,23 +358,50 @@ class G1TrackingTask:
             q0 = q0.torch if hasattr(q0, "torch") else q0
             q0 = q0[0, ids]
         self.default_q = q0.to(device=self.device, dtype=torch.float32).clone()
+        cfg = getattr(self.isaac_env, "cfg", None)
+        task = getattr(cfg, "task", None)
         self.mdp = getattr(self.isaac_env, "g1_mdp", None)
         if self.mdp is None:
-            env_cfg = getattr(self.isaac_env, "cfg", None)
+            reward_terms, unsupported = (
+                task.imagined_rewards() if task is not None else (None, ())
+            )
+            rewards = task.rewards if task is not None else None
             self.mdp = G1MDP(
                 self.library,
                 self.default_q,
-                reward_kernel_scale=getattr(env_cfg, "reward_kernel_scale", 1.0),
-                reward_heading_velocity=getattr(
-                    env_cfg, "reward_heading_velocity", False
+                reward_kernel_scale=getattr(cfg, "reward_kernel_scale", 1.0),
+                reward_heading_velocity=(
+                    task.quantities.tracking_errors.params["heading_velocity"]
+                    if task is not None
+                    else getattr(cfg, "reward_heading_velocity", False)
                 ),
+                reward_terms=reward_terms,
+                unsupported_rewards=unsupported,
+                reward_stds=rewards.stds() if rewards is not None else None,
             )
             self.isaac_env.g1_mdp = self.mdp
+        # Return-based schedules need a nonzero scale.
+        self.max_step_reward = (
+            sum(w for w in self.mdp.reward_weights.values() if w > 0) * CONTROL_DT
+            or None
+        )
         self._soft_limits = torch.stack((self.mdp.soft_lo, self.mdp.soft_hi), -1)
         self.increment_floor = torch.tensor(INCREMENT_FLOOR, device=self.device)
-        self.unsupported_rewards: list[str] = []
+        self.unsupported_rewards = list(self.mdp.unsupported_rewards)
+        if self.unsupported_rewards and not _live_only:
+            raise ValueError(
+                f"No differentiable G1 implementation for {self.unsupported_rewards}"
+            )
+        self.tracking_failure = True
         self.unsupported_terminations: list[str] = []
-        # ``wm.contact_reward``: this instance's own term. The env's task instance is
+        if task is not None:
+            self.tracking_failure, unsupported = task.imagined_termination()
+            self.unsupported_terminations = list(unsupported)
+            if unsupported and not _live_only:
+                raise ValueError(
+                    f"Unsupported G1 terminations for imagined rollouts: {unsupported}"
+                )
+        # ``mbrl.contact_reward``: this instance's own term. The env's task instance is
         # built without it, and the shared MDP and reward stay the task's.
         self.contact_reward = float(contact_reward)
         self.ref_contact_fix = bool(ref_contact_fix)
@@ -382,7 +413,7 @@ class G1TrackingTask:
 
     @property
     def policy_goal_dim(self) -> int:
-        """``wm.actor_arch=enc_dec``: the goal's width. The policy observation is the
+        """``mbrl.actor_arch=enc_dec``: the goal's width. The policy observation is the
         proprio history, then the goal (``policy_obs_from_parts``), so the goal is its
         last ``policy_goal_dim`` columns: 730 explicit, the command's width latent."""
         return self.policy_obs_dim - self.history * PROPRIO_DIM
@@ -390,25 +421,80 @@ class G1TrackingTask:
     def refresh(self) -> None:
         """The task has no curriculum or mutable reward thresholds."""
 
-    def read_obs(self, wm: Mapping[str, Tensor]) -> dict[str, Tensor]:
-        """Split the env's ``wm`` group into named tensors (current + history)."""
-        n = wm["root_state"].shape[0]
-        root = wm["root_state"].reshape(n, self.history, 13)
-        joint = wm["joint_state"].reshape(n, self.history, 58)
+    def read_obs(self, obs: Mapping[str, Tensor]) -> dict[str, Tensor]:
+        """Split the env's ``state`` group into named tensors (current + history)."""
+        n = obs["root_state"].shape[0]
+        root = obs["root_state"].reshape(n, self.history, 13)
+        joint = obs["joint_state"].reshape(n, self.history, 58)
         hist_states = torch.cat((root, joint), dim=-1)
-        cursor = wm["reference_cursor"]
+        cursor = obs["reference_cursor"]
         return {
             "state": hist_states[:, -1],
             "hist_states": hist_states,
-            "hist_actions": wm["last_action"].reshape(n, self.history, ACTION_DIM),
+            "hist_actions": obs["last_action"].reshape(n, self.history, ACTION_DIM),
             "rank": cursor[:, 0].round().long(),
             "frame": cursor[:, 1].round().long(),
             "episode_step": cursor[:, 2].round().long(),
-            "context": wm["sim_context"],
-            "push": wm["push_flag"].reshape(n) > 0.5
-            if "push_flag" in wm
+            "context": obs["sim_context"],
+            "push": obs["push_flag"].reshape(n) > 0.5
+            if "push_flag" in obs
             else torch.zeros(n, dtype=torch.bool, device=cursor.device),
         }
+
+    def _reference_rows(
+        self, rank: Tensor, frame: Tensor, count: int
+    ) -> tuple[Tensor, Tensor]:
+        """The state bank in use and its rows ``(B, count)`` from ``frame`` on."""
+        frames = frame[:, None] + torch.arange(count, device=frame.device)
+        lib = self.library
+        rows, _ = lib._index(rank, frames)
+        bank = lib.win_states if lib.win_active else lib.states
+        if lib._env_indexed:
+            bank = lib.env_window.fields["states"]
+        return bank, rows
+
+    def termination_risk(self, states: Tensor, rank: Tensor, frame0: Tensor) -> Tensor:
+        """Closeness of ``states`` (B, H + 1, S) to a tracking failure, (B, H + 1).
+
+        The larger of the root height and tilt errors, each over its threshold in
+        ``G1MDP.termination``: 1 is the hard failure boundary.
+        """
+        bank, rows = self._reference_rows(rank, frame0, states.shape[1])
+        height, tilt = root_tracking_errors(states, bank[rows, :7])
+        return torch.maximum(height.abs() / 0.25, tilt.abs() / 0.8)
+
+    def root_drift(
+        self, states: Tensor, rank: Tensor, frame: Tensor, *, mode: str = "exp"
+    ) -> Tensor:
+        """Per-step world XYZ displacement error from each rollout's own start.
+
+        Compare in the same axes as root_pos_error. Subtracting the initial
+        offset removes inherited position errors without cancelling yaw drift.
+        """
+        bank, rows = self._reference_rows(rank, frame, states.shape[1])
+        offset = states[..., :3] - bank[rows, :3]
+        drift = offset[:, 1:] - offset[:, :1]
+        s = drift.square() / 0.08**2
+        if mode == "exp":
+            return 1 - torch.exp(-s.sum(-1))
+        total = 2.0 * (torch.sqrt(1.0 + s.sum(-1)) - 1.0)
+        if mode == "huber":
+            return total
+        if mode != "huber_regime":
+            raise ValueError(f"Unsupported root_drift mode {mode!r}.")
+        ref = bank[rows[:, 1:], :13]
+        upright = 1.0 - 2.0 * ref[..., 4:6].square().sum(-1)
+        low = (ref[..., 2] < 0.57) & (upright > 0.66)
+        speed2 = ref[..., 7:9].square().sum(-1)
+        hold = low.float() / (1.0 + speed2 / 0.24**2)
+        xy = s[..., :2].sum(-1)
+        rotation = (upright < 0.6) | (ref[..., 10:12].square().sum(-1) > 3.6**2)
+        tilt = 1.0 - 2.0 * states[:, 1:, 4:6].square().sum(-1)
+        danger = ((tilt - upright) / 0.8).square()
+        vertical = 2.0 * (torch.sqrt(1.0 + s[..., 2]) - 1.0)
+        base = torch.where(rotation, 0.3 * total + 0.7 * vertical + 2.0 * danger, total)
+        horizontal = 2.0 * (torch.sqrt(1.0 + xy) - 1.0)
+        return base + horizontal * (0.65 * hold)
 
     def clip_end(self, rank: Tensor, frame: Tensor) -> Tensor:
         """True where ``frame`` is the clip's last frame or past it."""
@@ -424,10 +510,94 @@ class G1TrackingTask:
         """
         return self.library.frames_left(rank, frame) >= horizon
 
-    def wm_input(self, state: Tensor, action: Tensor, context: Tensor) -> Tensor:
-        return torch.cat(
-            (invariant_features(state), action, normalize_context(context)), -1
+    _pd_scale: Tensor | None = None
+    _sole: Tensor | None = None
+    _fused_feet = None
+
+    def bind_fused_feet(self) -> None:
+        if self._sole is None:
+            raise ValueError("Fused feet require sole features")
+        if self._sole.is_cuda:
+            from imitationlab.envs.isaaclab.task_model.g1_feet_cuda import prepare
+
+            self._fused_feet = prepare(self.kin)
+
+    def bind_drive_error(
+        self, enabled: bool = True, *, foot_support: bool = False
+    ) -> None:
+        """Append the measured joint target error to the model features."""
+        self._pd_scale = (
+            self._action_scale("mbrl.dynamics_drive_error") if enabled else None
         )
+        self.dynamics_input_dim = type(self).dynamics_input_dim + (
+            ACTION_DIM if enabled else 0
+        )
+        self._sole = None
+        self._fused_feet = None
+        if foot_support:
+            if not enabled:
+                raise ValueError("Foot features require drive errors.")
+            # Centers of the four 5 mm collision spheres in each ankle-roll link.
+            self._sole = self.default_q.new_tensor(
+                [
+                    [-0.05, 0.025, -0.03],
+                    [-0.05, -0.025, -0.03],
+                    [0.12, 0.03, -0.03],
+                    [0.12, -0.03, -0.03],
+                ]
+            )
+            self.dynamics_input_dim += 20
+
+    def _foot_support(self, state: Tensor, sole: Tensor) -> Tensor:
+        """Predict sole approach, speed and local slip over half a control step."""
+        if (
+            state.is_cuda
+            and state.dtype == torch.float32
+            and sole.dtype == torch.float32
+            and not sole.requires_grad
+            and self._fused_feet is not None
+        ):
+            return self._fused_feet(state.reshape(-1, state.shape[-1]), sole).reshape(
+                *state.shape[:-1], 20
+            )
+        p, quat, v, w, q, qd = unpack(state)
+        pos, rot, vel, omega = self.kin.forward_with_velocity(
+            p, quat_wxyz_to_matrix(quat), q, v, w, qd, FEET
+        )
+        # Elementwise 3x3 products: ``@`` here has a 4x3 operand, which
+        # ``mbrl.elementwise_3x3`` leaves as an fp32 batched GEMM.
+        arm = (sole.unsqueeze(-2) * rot.unsqueeze(-3)).sum(-1)
+        height = pos[..., 2:3] + arm[..., 2] - 0.005
+        velocity = vel.unsqueeze(-2) + torch.linalg.cross(omega.unsqueeze(-2), arm)
+        normal = velocity[..., 2]
+        z = height + 0.5 * CONTROL_DT * normal
+        contact = torch.sigmoid((0.003 - z) * 180.0)
+        slip = (velocity.unsqueeze(-1) * rot.unsqueeze(-3)).sum(-2)[..., :2].mean(-2)
+        return torch.cat(
+            (
+                (z / 0.012).tanh(),
+                contact * normal,
+                (slip * contact.amax(-1, keepdim=True)).tanh(),
+            ),
+            -1,
+        ).flatten(-2)
+
+    def dynamics_input(
+        self,
+        state: Tensor,
+        action: Tensor,
+        context: Tensor,
+        base: Tensor | None = None,
+    ) -> Tensor:
+        features = (invariant_features(state), action, normalize_context(context))
+        if self._pd_scale is None:
+            return torch.cat(features, -1)
+        q = unpack(state)[4]
+        target = self.default_q + context[..., 1:30] + self._pd_scale * action
+        features = (*features, target - q)
+        if self._sole is not None:
+            features = (*features, self._foot_support(state, self._sole))
+        return torch.cat(features, -1)
 
     def proprio(
         self, states: Tensor, actions: Tensor, context: Tensor, noise: bool
@@ -511,13 +681,13 @@ class G1TrackingTask:
         return self.policy_obs_from_parts(prop, hist_states[..., -1, :], rank, frame)
 
     def policy_obs_from_env(self, *tensors: Tensor) -> Tensor:
-        wm = dict(zip((key[1] for key in self.policy_in_keys), tensors))
-        rows = self.read_obs(wm)
+        obs = dict(zip((key[1] for key in self.policy_in_keys), tensors))
+        rows = self.read_obs(obs)
         if self.sensor_noise:
             # The deployed actor receives the actual persistent noisy history
             # kept by the env, rather than re-noising old observations.
             return self.policy_obs_from_parts(
-                wm["proprio_history"].reshape(-1, self.history, PROPRIO_DIM),
+                obs["proprio_history"].reshape(-1, self.history, PROPRIO_DIM),
                 rows["state"],
                 rows["rank"],
                 rows["frame"],
@@ -543,6 +713,35 @@ class G1TrackingTask:
 
     explicit_goal = goal
 
+    def collection_obs_fn(self) -> Callable[..., Tensor]:
+        """Bind once for the current published observation in world order.
+
+        G1Reference advances its window before publishing the cursor. Replay,
+        terminal observations and reordered batches must use the original task.
+        """
+        lib = self.library
+        window = lib.env_window
+        if (
+            window is None
+            or self.goal_mode != "explicit"
+            or self.goal_stride != 1
+            or self.goal_frames > window.lookahead
+            or lib.goal_table is not None
+            or lib.win_active
+            or lib.env_win_active
+            or getattr(self.isaac_env, "reference", None) is None
+            or self.isaac_env.reference.window is not window
+            or self.isaac_env.num_envs != len(window.rank)
+        ):
+            return self.policy_obs_from_parts
+
+        # Share storage while isolating the active-window flags and last-index
+        # bookkeeping from the simulator and the learner's replay window.
+        live = copy(self)
+        live.library = copy(lib)
+        live.library.env_window_activate(True)
+        return live.policy_obs_from_parts
+
     def policy_obs_from_parts(
         self,
         proprio_hist: Tensor,
@@ -566,7 +765,7 @@ class G1TrackingTask:
     ref_contact_fix: bool = False
 
     def bind_structured(self) -> float:
-        """``wm.wm_structured``: the drift weight c = (n + 1) / (2 n) of the env's n
+        """``mbrl.dynamics_structured``: the drift weight c = (n + 1) / (2 n) of the env's n
         physics substeps per control step (``sim.physics.num_substeps`` times
         ``decimation``). The task fixes one control step of 0.02 s with four Newton
         substeps, so c = 0.625, NDM Gym's value. The state's velocities are the root
@@ -582,17 +781,17 @@ class G1TrackingTask:
         )
         if substeps is None or decimation is None:
             raise ValueError(
-                "wm.wm_structured derives its drift from the env's sim.physics.num_substeps and decimation, which this env does not expose."
+                "mbrl.dynamics_structured derives its drift from the env's sim.physics.num_substeps and decimation, which this env does not expose."
             )
         self._drift_weight = drift_weight(int(substeps) * int(decimation))
         return self._drift_weight
 
     def structured_targets(self, state: Tensor, next_state: Tensor) -> Tensor:
-        """``wm.wm_structured``: the model's targets for ``state -> next_state``."""
+        """``mbrl.dynamics_structured``: the model's targets for ``state -> next_state``."""
         return structured_targets(state, next_state, self._drift_weight)
 
     def structured_integrate(self, state: Tensor, output: Tensor) -> Tensor:
-        """``wm.wm_structured``: the next state from the model's outputs."""
+        """``mbrl.dynamics_structured``: the next state from the model's outputs."""
         return structured_integrate(state, output, self._drift_weight)
 
     def mlx_task(self):
@@ -604,16 +803,18 @@ class G1TrackingTask:
         self._mlx_task = G1MLXTask.bind(self, getattr(self, "_mlx_task", None))
         return self._mlx_task
 
-    def mlx_world_model_math(self):
-        """``wm.wm_update_backend=mlx``: this task's world-model state math in MLX."""
-        from imitationlab.envs.isaaclab.task_model.mlx import G1WorldModelMath  # noqa: PLC0415
+    def mlx_dynamics_math(self):
+        """``mbrl.dynamics_update_backend=mlx``: this task's dynamics state math in MLX."""
+        from imitationlab.envs.isaaclab.task_model.mlx import G1DynamicsMath  # noqa: PLC0415
 
         if self._drift_weight is None:
-            raise ValueError("wm.wm_update_backend=mlx needs wm.wm_structured.")
-        return G1WorldModelMath(self._drift_weight)
+            raise ValueError(
+                "mbrl.dynamics_update_backend=mlx needs mbrl.dynamics_structured."
+            )
+        return G1DynamicsMath(self._drift_weight)
 
     def bind_reference_setpoint(self) -> None:
-        """``wm.actor_residual``: bind ``reference_setpoint`` to the env and check it.
+        """``mbrl.actor_residual``: bind ``reference_setpoint`` to the env and check it.
 
         The action scale comes from the env's ``joint_pos`` action term, in
         ``G1_ISAACLAB_JOINT_NAMES`` order, so the setpoint is the one the env
@@ -626,14 +827,14 @@ class G1TrackingTask:
         outside the training loop (it reads the device).
         """
         names = G1_ISAACLAB_JOINT_NAMES
-        scale = self._action_scale("wm.actor_residual")
+        scale = self._action_scale("mbrl.actor_residual")
         lo = self.history * PROPRIO_DIM + GOAL_FRAME_JOINT_POS
         if (
             self.policy_obs_dim
             != self.history * PROPRIO_DIM + self.goal_frames * GOAL_FRAME_DIM
         ):
             raise ValueError(
-                "wm.actor_residual: the policy observation is not proprio history then goal frames."
+                "mbrl.actor_residual: the policy observation is not proprio history then goal frames."
             )
         columns = slice(lo, lo + len(names))
         lengths = self.library.length[:1024]
@@ -650,7 +851,7 @@ class G1TrackingTask:
             obs[..., columns], expected
         ):
             raise ValueError(
-                f"wm.actor_residual: policy observation columns {lo}:{lo + len(names)} are not the reference joint positions of frame f + 1."
+                f"mbrl.actor_residual: policy observation columns {lo}:{lo + len(names)} are not the reference joint positions of frame f + 1."
             )
         self._setpoint_scale = scale.clone()
         self._setpoint_columns = columns
@@ -695,8 +896,8 @@ class G1TrackingTask:
     """The window keys ``mirror_window`` maps, and how: every physical one. Masks,
     cursors and outcomes (``valid``, ``ended``, rank, frame, rewards) stay."""
 
-    def bind_mirror(self) -> None:
-        """``wm.wm_mirror``: actions mirror as joints only if the default pose and the
+    def bind_mirror(self) -> G1Mirror:
+        """``mbrl.dynamics_mirror``: actions mirror as joints only if the default pose and the
         env's action scale are left-right symmetric (an action is a setpoint
         (target - default - offset) / scale); refuse an asset where they are not.
         Runs once, outside the training loop (it reads the device)."""
@@ -705,21 +906,24 @@ class G1TrackingTask:
             mirror.joints(self.default_q), self.default_q, atol=1e-6, rtol=0
         ):
             raise ValueError(
-                "wm.wm_mirror needs a left-right symmetric default pose (roll and yaw joints opposite)."
+                "mbrl.dynamics_mirror needs a left-right symmetric default pose (roll and yaw joints opposite)."
             )
-        scale = self._action_scale("wm.wm_mirror")
+        scale = self._action_scale("mbrl.dynamics_mirror")
         if not torch.allclose(scale[mirror.perm], scale, atol=0, rtol=1e-6):
             raise ValueError(
-                "wm.wm_mirror needs the same action scale on each left and right joint."
+                "mbrl.dynamics_mirror needs the same action scale on each left and right joint."
             )
         self._mirror = mirror
+        return mirror
 
     def mirror_window(self, window: dict[str, Tensor], n: int) -> dict[str, Tensor]:
-        """``wm.wm_mirror``: replay ``window`` with its first ``n`` rows replaced by
+        """``mbrl.dynamics_mirror``: replay ``window`` with its first ``n`` rows replaced by
         their mirror images on every physical key (``MIRRORED_KEYS``), a terminal
         transition's true state (``next_state``) included. Needs ``bind_mirror``."""
         out = dict(window)
         for key, kind in self.MIRRORED_KEYS:
+            if key not in window:
+                continue
             x = window[key]
             out[key] = torch.cat((getattr(self._mirror, kind)(x[:n]), x[n:]))
         return out
@@ -727,7 +931,7 @@ class G1TrackingTask:
     def perturb_start(
         self, state: Tensor, std: float, generator: torch.Generator | None = None
     ) -> Tensor:
-        """``wm.imag_start_perturb``: ``state`` with N(0, ``std``^2) m/s added to the
+        """``mbrl.imag_start_perturb``: ``state`` with N(0, ``std``^2) m/s added to the
         root's horizontal linear velocity, world x and y; its z and every other
         column stay (NDM Gym's ``perturb_start``). ``state`` itself is not changed."""
         p, quat, v, w, q, qd = unpack(state)
@@ -744,12 +948,63 @@ class G1TrackingTask:
         q = obs[..., self._setpoint_columns]
         return (q - self.default_q) / self._setpoint_scale
 
+    def actor_input_slice(self, history: int, preview: int) -> slice:
+        """Most recent history followed by the first requested future poses."""
+        if not (1 <= history <= self.history and 1 <= preview <= self.goal_frames):
+            raise ValueError("Actor history and preview must each be 1 to 10")
+        boundary = self.history * PROPRIO_DIM
+        return slice(
+            boundary - history * PROPRIO_DIM, boundary + preview * GOAL_FRAME_DIM
+        )
+
+    def initial_collection_action(self, obs: Tensor) -> Tensor:
+        """Excite the drives around a velocity lead before fitting the initial actor."""
+        from .g1_inverse import velocity_lead
+
+        return velocity_lead(obs, self.default_q, self._setpoint_scale)
+
+    # Positive and negative ReLU channels for the lead, correction and tilt.
+    inverse_channels = 2 * (2 * ACTION_DIM + 2)
+
+    def fit_initial_controller(self, state, next_state, action, context):
+        """Fit a direct controller from this run's own initial replay."""
+        from .g1_inverse import fit_prior
+
+        return fit_prior(
+            state, next_state, action, context, self.default_q, self._setpoint_scale
+        )
+
+    _critic_failure_features = False
+
+    _critic_feet: tuple[int, int] | None = None
+
+    def bind_critic_foot_support(self) -> None:
+        if self._critic_feet is None:
+            left, right = FEET
+            self._critic_feet = (
+                self.body_names.index(left),
+                self.body_names.index(right),
+            )
+            self.critic_obs_dim += 4
+
+    def bind_critic_failure_features(self) -> None:
+        if not self._critic_failure_features:
+            self.critic_obs_dim += 8
+            self._critic_failure_features = True
+
     def critic_obs(
         self, state: Tensor, context: Tensor, rank: Tensor, frame: Tensor
     ) -> Tensor:
         return torch.cat(
             (
-                self.mdp.critic_features(state, context, rank, frame),
+                self.mdp.critic_features(
+                    state,
+                    context,
+                    rank,
+                    frame,
+                    failure=self._critic_failure_features,
+                    feet=self._critic_feet,
+                ),
                 self.goal(state, rank, frame),
             ),
             -1,
@@ -779,17 +1034,21 @@ class G1TrackingTask:
     ) -> tuple[Tensor, dict[str, Tensor]]:
         return self.mdp.reward(next_state, action, prev_action, rank, frame + 1)
 
+    def build_leg_clearance(self, weight: float, margin: float):
+        """Keep the fitted geometry out of live rewards and the deployed policy."""
+        from .g1_leg_gap import G1LegClearance
+
+        if self.max_step_reward is None:
+            raise ValueError("Leg clearance needs a positive reward scale.")
+        return G1LegClearance(weight * self.max_step_reward, margin).to(self.device)
+
     def build_reference_tables(self, *, goal: bool, bodies: bool) -> None:
-        """``wm.goal_table``, ``wm.reference_body_table``. The env and the model share
+        """``mbrl.goal_table``, ``mbrl.reference_body_table``. The env and the model share
         the library, so both read the tables."""
         if goal:
             self.library.build_goal_table(self.goal_frames)
         if bodies:
             self.library.build_body_table()
-
-    def compile_collection_reward(self) -> None:
-        """``wm.compile_eager``: the env computes its reward with the shared MDP."""
-        self.mdp.compile_measured_reward()
 
     def termination(
         self,
@@ -799,7 +1058,33 @@ class G1TrackingTask:
         frame: Tensor,
         hard: bool = False,
     ) -> Tensor:
+        if not self.tracking_failure:
+            return torch.zeros_like(
+                next_state[..., 0], dtype=torch.bool if hard else next_state.dtype
+            )
         return self.mdp.termination(next_state, rank, frame + 1, hard=hard)
+
+    def actor_tracking_aux(
+        self,
+        next_state: Tensor,
+        action: Tensor,
+        prev_action: Tensor,
+        context: Tensor,
+        rank: Tensor,
+        frame: Tensor,
+    ) -> tuple[tuple[Tensor, Tensor], Tensor]:
+        """Return ``((reward, local_aux), done)`` for G1 imagined actor updates."""
+        reward, parts = self.mdp.reward(
+            next_state,
+            action,
+            prev_action,
+            rank,
+            frame + 1,
+            contact=self._contact(rank, frame + 1) if self.contact_reward > 0 else None,
+            include_local_aux=True,
+        )
+        done = self.termination(next_state, context, rank, frame)
+        return (reward, parts["local_aux"]), done
 
     def reward_and_termination(
         self,
@@ -848,13 +1133,17 @@ class G1TrackingTask:
         }
 
     def describe(self) -> dict[str, Any]:
+        start_gap = getattr(getattr(self.isaac_env, "cfg", None), "start_gap", 0.0)
         return (
             {
                 "task": "g1-v3",
-                "reward_terms": dict(REWARD_WEIGHTS),
-                "unsupported_rewards": [],
-                "termination_terms": ["root_height", "root_tilt"],
-                "unsupported_terminations": [],
+                **({"start_gap": start_gap} if start_gap else {}),
+                "reward_terms": dict(self.mdp.reward_weights),
+                "unsupported_rewards": list(self.unsupported_rewards),
+                "termination_terms": ["root_height", "root_tilt"]
+                if self.tracking_failure
+                else [],
+                "unsupported_terminations": self.unsupported_terminations,
                 "goal": self.goal_binding(),
                 "policy_obs_dim": self.policy_obs_dim,
                 "critic_obs_dim": self.critic_obs_dim,
@@ -865,8 +1154,13 @@ class G1TrackingTask:
             }
             | (
                 {}
+                if self.mdp.reward_stds == REWARD_STDS
+                else {"reward_stds": dict(self.mdp.reward_stds)}
+            )
+            | (
+                {}
                 if self._drift_weight is None
-                else {"wm_structured_drift_weight": self._drift_weight}
+                else {"dynamics_structured_drift_weight": self._drift_weight}
             )
             | (
                 {}
@@ -890,7 +1184,7 @@ class G1LatentTrackingTask(G1TrackingTask):
     """
 
     goal_depends_on_state = True  # the encoder reads the robot's heading
-    # No ``wm.actor_residual``: the deployed input holds the command z, not the
+    # No ``mbrl.actor_residual``: the deployed input holds the command z, not the
     # reference pose, and adding the raw reference would break its binding.
     reference_setpoint = None
     bind_reference_setpoint = None
@@ -908,7 +1202,7 @@ class G1LatentTrackingTask(G1TrackingTask):
         if goal_mode != "z":
             raise ValueError("The latent task requires goal_mode='z'.")
         super().__init__(env, device, **kwargs)
-        # ``wm.skill_bf16``: the frozen encoder's matmuls under bf16 autocast (its
+        # ``mbrl.skill_bf16``: the frozen encoder's matmuls under bf16 autocast (its
         # LayerNorms stay fp32). The actor's own bf16 autocast already rounds z at
         # its first matmul; the env's deployed encoder stays fp32.
         self.skill_bf16 = bool(skill_bf16)
@@ -927,9 +1221,7 @@ class G1LatentTrackingTask(G1TrackingTask):
                 shared.weights_sha256,
                 shared.frames,
             ):
-                raise ValueError(
-                    "Environment and WMBPTT skill encoder bindings differ."
-                )
+                raise ValueError("Environment and MBRL skill encoder bindings differ.")
         self.skill = shared
         self.goal_mode = "z"
         plane = getattr(self.isaac_env, "expert_data_plane", None)

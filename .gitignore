@@ -80,3 +80,5 @@ id_dsa*
 *.pt
 *.pth
 *.onnx
+
+/MUJOCO_LOG.TXT

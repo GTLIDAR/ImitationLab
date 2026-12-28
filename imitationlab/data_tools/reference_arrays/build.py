@@ -97,7 +97,7 @@ G1_TRACKED_BODY_NAMES: tuple[str, ...] = (
     "right_wrist_yaw_link",
 )
 
-#: WXYZ -> XYZW, matching ``_WXYZ_TO_XYZW`` in ``expert_data_plane.py``.
+#: WXYZ -> XYZW, Isaac Lab's quaternion layout.
 WXYZ_TO_XYZW = [1, 2, 3, 0]
 
 #: Per-frame members with a single trailing width.

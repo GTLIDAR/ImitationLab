@@ -55,12 +55,12 @@ and embedding dimensions are 64, and the DiffSR f/g/mu hidden layers are
 
 Each tracker uses `--max-iterations 2` with 16 environments and seed 42.
 That flag sets a rollout-frame budget: PPO completes two rollout updates
-(768 transitions), while world-model learners complete one learner iteration
+(768 transitions), while model-based learners complete one learner iteration
 after their replay warmup (1,024 transitions).
-PPO uses its normal model settings. World-model learners use replay warmup 64,
-world-model and imagination batch sizes 32, horizon 4, world-model and actor
+PPO uses its normal model settings. Model-based learners use replay warmup 64,
+dynamics and imagination batch sizes 32, horizon 4, dynamics and actor
 hidden layers `[64, 64, 64]`, and critic layers `[64, 64]`. Compilation is not
-disabled. The historical smoke set `agent.wm.wm_warmup_iters=0` so latent runs
+disabled. The historical smoke set `agent.mbrl.dynamics_warmup_iters=0` so latent runs
 updated the actor and critic within this short budget. That override masked
 a launcher bug: latent runs did not receive the shared fast learner defaults.
 The current launcher applies those defaults, including zero model-only warmup,
@@ -120,7 +120,7 @@ reference library and per-environment GPU windows. Explicit training recipes,
 the observation/action contract, and checkpoint tensor layouts are unchanged.
 Storage overrides remain available to callers.
 
-The short smoke also set world-model warmup to zero and required positive
+The short smoke also set dynamics warmup to zero and required positive
 optimizer step counters. Full-budget testing later found latent runs ending
 during the unintended 500-iteration model warmup, without an actor update.
 The launcher now shares learner defaults across interfaces, and the learning

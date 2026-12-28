@@ -85,6 +85,14 @@ G1_TRACKED_BODY_NAMES: tuple[str, ...] = (
     "right_wrist_yaw_link",
 )
 
+#: The four end effectors, all of them tracked bodies.
+G1_EE_BODY_NAMES: tuple[str, ...] = (
+    "left_ankle_roll_link",
+    "right_ankle_roll_link",
+    "left_wrist_yaw_link",
+    "right_wrist_yaw_link",
+)
+
 
 def _rpy_matrix(roll: float, pitch: float, yaw: float) -> Tensor:
     """URDF fixed-axis rpy: R = Rz(yaw) Ry(pitch) Rx(roll)."""
@@ -294,6 +302,10 @@ class G1Kinematics(nn.Module):
             if parent not in needed:
                 needed.add(parent)
                 frontier.append(parent)
+        # Unbind once so backward assembles each joint gradient in one pass.
+        # Separate selects scatter into a full joint vector for every link.
+        angles = joint_pos.unbind(-1)
+        rates = joint_vel.unbind(-1) if joint_vel is not None else ()
         with_velocity = root_lin_vel is not None
         positions: dict[int, Tensor] = {0: root_pos}
         rotations: dict[int, Tensor] = {0: root_rot}
@@ -318,6 +330,7 @@ class G1Kinematics(nn.Module):
                     parent_rot.shape
                 )
             q_index = self._qpos_index[k]
+            slot = self._axis_slot[k]
             if with_velocity:
                 omega = ang[parent]
                 lin[link] = lin[parent] + torch.linalg.cross(
@@ -325,29 +338,29 @@ class G1Kinematics(nn.Module):
                 )
                 if q_index >= 0:
                     # Joint axis in the root frame: joint frame = parent * origin.
-                    axis_w = (rotation * self.axes[k].to(dtype=rotation.dtype)).sum(-1)
-                    omega = omega + axis_w * joint_vel[..., q_index].unsqueeze(-1)
+                    axis_w = (
+                        rotation[..., :, slot]
+                        if slot >= 0
+                        else (rotation * self.axes[k].to(dtype=rotation.dtype)).sum(-1)
+                    )
+                    omega = omega + axis_w * rates[q_index].unsqueeze(-1)
                 ang[link] = omega
             if q_index >= 0:
-                if self._axis_slot[k] >= 0:
+                if slot >= 0:
                     # R @ Rot(e_a, q) for a coordinate axis e_a: columns (i, j) after a
                     # rotate by the angle, column a is unchanged. Far cheaper than a
                     # batched 3x3 matmul with a Rodrigues matrix.
-                    angle = joint_pos[..., q_index].unsqueeze(-1)
+                    angle = angles[q_index].unsqueeze(-1)
                     c, s_ = torch.cos(angle), torch.sin(angle)
-                    i, j = _CYCLIC_PAIR[self._axis_slot[k]]
-                    col_i, col_j = rotation[..., :, i], rotation[..., :, j]
-                    cols = [
-                        rotation[..., :, 0],
-                        rotation[..., :, 1],
-                        rotation[..., :, 2],
-                    ]
+                    i, j = _CYCLIC_PAIR[slot]
+                    cols = list(rotation.unbind(-1))
+                    col_i, col_j = cols[i], cols[j]
                     cols[i] = c * col_i + s_ * col_j
                     cols[j] = c * col_j - s_ * col_i
                     rotation = torch.stack(cols, dim=-1)
                 else:
                     rotation = rotation @ axis_angle_matrix(
-                        self.axes[k].to(dtype=joint_pos.dtype), joint_pos[..., q_index]
+                        self.axes[k].to(dtype=joint_pos.dtype), angles[q_index]
                     )
             positions[link] = position
             rotations[link] = rotation
@@ -393,10 +406,27 @@ def matrix_to_rot6d(rotation: Tensor, *, layout: str = "interleaved") -> Tensor:
     raise ValueError(msg)
 
 
-def quat_wxyz_to_matrix(quat: Tensor) -> Tensor:
+def _unit_wxyz(quat: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     w, x, y, z = quat.unbind(-1)
     norm = torch.sqrt(w * w + x * x + y * y + z * z).clamp_min(1.0e-12)
-    w, x, y, z = w / norm, x / norm, y / norm, z / norm
+    return w / norm, x / norm, y / norm, z / norm
+
+
+def root_tracking_errors(live: Tensor, reference: Tensor) -> tuple[Tensor, Tensor]:
+    """Signed height and R[2,2] errors using the same normalization as G1 termination."""
+
+    def upright(root: Tensor) -> Tensor:
+        q = root[..., 3:7]
+        _, x, y, _ = _unit_wxyz(q)
+        alignment = 1 - 2 * (x * x + y * y)
+        # Infinite w or z can yield finite normalized x and y.
+        return torch.where(q.isfinite().all(-1), alignment, torch.nan)
+
+    return live[..., 2] - reference[..., 2], upright(live) - upright(reference)
+
+
+def quat_wxyz_to_matrix(quat: Tensor) -> Tensor:
+    w, x, y, z = _unit_wxyz(quat)
     rows = [
         [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
         [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],

@@ -10,6 +10,7 @@ import signal
 import sys
 import uuid
 import warnings
+from contextlib import ExitStack
 from pathlib import Path
 
 import torch
@@ -64,7 +65,7 @@ from isaaclab.envs import (
     ManagerBasedRLEnvCfg,
 )
 from isaaclab.utils.io import dump_yaml
-from imitationlab.envs.isaaclab.contracts.g1_reset_sampling import (
+from imitationlab.envs.isaaclab.motion.adaptive import (
     install_reset_stats_persistence,
 )
 from imitationlab.envs.isaaclab.envs.torchrl_adapter import (
@@ -72,8 +73,8 @@ from imitationlab.envs.isaaclab.envs.torchrl_adapter import (
     attach_terminal_obs_reader,
 )
 from imitationlab.evaluation.video_capture import attach_video_capture
-from imitationlab.algorithms import PPO, WMBPTT
-from imitationlab.algorithms.common.world_model.speed_options import (
+from imitationlab.algorithms import PPO, MBRL
+from imitationlab.algorithms.common.model_based.speed_options import (
     apply_compile_options,
 )
 from imitationlab.algorithms.common.config import AlgorithmConfig, TrainerConfig
@@ -103,7 +104,7 @@ warnings.filterwarnings(
 logger = logging.getLogger(__name__)
 logging.getLogger("imitationlab.data_tools").setLevel(logging.WARNING)
 
-ALGORITHM_CLASS_MAP = {"PPO": PPO, "WMBPTT": WMBPTT}
+ALGORITHM_CLASS_MAP = {"PPO": PPO, "MBRL": MBRL}
 
 
 def _render_frame_to_numpy(frame):
@@ -352,20 +353,14 @@ def train(
     env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg,
     agent_cfg: AlgorithmConfig,
     args_cli: argparse.Namespace,
+    stack: ExitStack,
 ) -> None:
-    """Train an ImitationLab agent inside an already-selected simulation lifecycle."""
-    # The environment's declared command interface is the authority on every
-    # command input key and on whether the actor consumes a latent. Binding the
-    # agent to it makes the historical env/agent mismatch impossible rather than
-    # validated after the fact; `sync_input_keys` runs as part of the binding.
-    from imitationlab.envs.isaaclab.tasks.manager_based.imitation.command_interface import (
-        bind_command_interface,
-    )
+    """Prepare the scene and recorder before starting simulation."""
+    # A declared command interface is the authority on every command input key;
+    # binding the agent here prevents an env/agent mismatch.
+    from imitationlab.runners.env_binding import bind_env_config
 
-    if bind_command_interface(agent_cfg, env_cfg) is None:
-        sync_input_keys = getattr(agent_cfg, "sync_input_keys", None)
-        if callable(sync_input_keys):
-            sync_input_keys()
+    bind_env_config(agent_cfg, env_cfg)
 
     # randomly sample a seed if seed = -1
     if args_cli.seed == -1:
@@ -443,10 +438,10 @@ def train(
             agent_cfg.collector.total_frames = aligned_total_frames
     if not agent_cfg.logger.log_dir:
         learner = args_cli.algorithm.lower()
-        if args_cli.algorithm == "WMBPTT":
-            if agent_cfg.wm.dynamics_model == "diffsr":
+        if args_cli.algorithm == "MBRL":
+            if agent_cfg.mbrl.dynamics_model == "diffsr":
                 learner = "diffsr"
-            elif agent_cfg.wm.actor_source == "real":
+            elif agent_cfg.mbrl.actor_source == "real":
                 learner = "svg"
             else:
                 learner = "supermimic"
@@ -522,7 +517,7 @@ def train(
     # set the IO descriptors export flag if requested
     if isinstance(env_cfg, ManagerBasedRLEnvCfg):
         env_cfg.export_io_descriptors = args_cli.export_io_descriptors
-    else:
+    elif args_cli.export_io_descriptors:
         logger.warning(
             "IO descriptors are only supported for manager based RL environments. No IO descriptors will be exported."
         )
@@ -548,11 +543,13 @@ def train(
         )
         print(f"[INFO] Recording videos during training to: {video_capture.directory}")
 
-    # WMBPTT's process-wide compile options come first: env helpers compile.
-    if args_cli.algorithm == "WMBPTT":
-        apply_compile_options(agent_cfg.wm)
+    # MBRL's process-wide compile options come first: env helpers compile.
+    if args_cli.algorithm == "MBRL":
+        apply_compile_options(agent_cfg.mbrl)
 
-    # create isaac environment
+    from imitationlab.runners.launch_compat import launch_task
+
+    stack.enter_context(launch_task(env_cfg, args_cli))
     env = gym.make(args_cli.task, cfg=env_cfg)
     # Construction resolves runtime bindings (including frozen encoder hashes).
     # Keep the saved environment contract equal to the one actually initialized.
@@ -578,14 +575,14 @@ def train(
     )
 
     agent_class = ALGORITHM_CLASS_MAP[args_cli.algorithm]
-    if args_cli.algorithm == "WMBPTT":
+    if args_cli.algorithm == "MBRL":
         from imitationlab.algorithms import DiffSR, SVG, SuperMimic
 
         agent_class = (
             DiffSR
-            if agent_cfg.wm.dynamics_model == "diffsr"
+            if agent_cfg.mbrl.dynamics_model == "diffsr"
             else SVG
-            if agent_cfg.wm.actor_source == "real"
+            if agent_cfg.mbrl.actor_source == "real"
             else SuperMimic
         )
     agent_kwargs = {}

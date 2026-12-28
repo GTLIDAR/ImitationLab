@@ -5,8 +5,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from imitationlab.algorithms import WMBPTT, DiffSR, SuperMimic, SVG
-from imitationlab.algorithms.common.world_model.learner import WorldModelLearner
+from imitationlab.algorithms import MBRL, DiffSR, SuperMimic, SVG
+from imitationlab.algorithms.common.model_based.learner import ModelBasedLearner
 
 ALGO_ROOT = Path(__file__).resolve().parents[1]
 COMMON_ROOT = ALGO_ROOT / "common"
@@ -62,11 +62,11 @@ def test_algorithms_remain_simulator_independent() -> None:
     )
 
 
-def test_world_model_learner_hierarchy_and_mro() -> None:
-    """Concrete world-model learners inherit cleanly from WorldModelLearner."""
-    for cls in (SuperMimic, SVG, DiffSR, WMBPTT):
-        assert issubclass(cls, WorldModelLearner)
+def test_model_based_learner_hierarchy_and_mro() -> None:
+    """Concrete model-based learners inherit cleanly from ModelBasedLearner."""
+    for cls in (SuperMimic, SVG, DiffSR, MBRL):
+        assert issubclass(cls, ModelBasedLearner)
     assert issubclass(DiffSR, SuperMimic)
-    assert issubclass(WMBPTT, DiffSR)
-    assert issubclass(WMBPTT, SVG)
-    assert issubclass(WMBPTT, SuperMimic)
+    assert issubclass(MBRL, DiffSR)
+    assert issubclass(MBRL, SVG)
+    assert issubclass(MBRL, SuperMimic)

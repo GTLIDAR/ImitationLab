@@ -2,25 +2,18 @@
 
 from __future__ import annotations
 
-import importlib.util
-from pathlib import Path
 
 import pytest
 import torch
 
-_PATH = Path(__file__).parent.parent / "contracts/g1_reset_sampling.py"
-_SPEC = importlib.util.spec_from_file_location("g1_reset_sampling_masked", _PATH)
-assert _SPEC is not None and _SPEC.loader is not None
-_MODULE = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(_MODULE)
-G1ResetSampler = _MODULE.G1ResetSampler
+from imitationlab.envs.isaaclab.motion.adaptive import AdaptiveResetSampler
 
 NUM_ENVS = 8
 
 
 def _pair(fail_share: float = 0.0):
     def make():
-        return G1ResetSampler(
+        return AdaptiveResetSampler(
             torch.tensor([120, 55, 301]),
             num_envs=NUM_ENVS,
             discount=0.9,
@@ -122,7 +115,7 @@ def test_inverse_cdf_draws_follow_the_sampling_distribution(fail_share) -> None:
     if fail_share:
         sampler.bin_fail[3] = 0.5
     n = 400_000
-    big = G1ResetSampler(
+    big = AdaptiveResetSampler(
         sampler.lengths, num_envs=n, discount=0.9, fail_share=fail_share
     )
     big.bin_G.copy_(sampler.bin_G)
@@ -171,7 +164,9 @@ def test_masked_bookkeeping_replays_as_a_graph_bit_for_bit_without_a_sync(
     lengths = torch.tensor([120, 55, 301], device=device)
 
     def make():
-        return G1ResetSampler(lengths, num_envs=n, discount=0.9, fail_share=fail_share)
+        return AdaptiveResetSampler(
+            lengths, num_envs=n, discount=0.9, fail_share=fail_share
+        )
 
     eager, graphed = make(), make()
     reward = torch.zeros(n, device=device)

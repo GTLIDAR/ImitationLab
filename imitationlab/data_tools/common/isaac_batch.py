@@ -5,16 +5,12 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Batch replay motion sources and export one NPZ per motion in a single Isaac Sim session."""
-
-# Launch Isaac Sim Simulator first.
+"""Batch replay motion sources and export one NPZ per motion with standalone Isaac Lab."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
-import sys
 from tempfile import TemporaryDirectory
 import warnings
 from dataclasses import dataclass
@@ -31,28 +27,7 @@ except ImportError:  # pragma: no cover - fallback only used in misconfigured en
     from tqdm.auto import tqdm
 
 
-def _append_workspace_sources() -> None:
-    """Best-effort source path setup for local mono-workspace usage."""
-    this_file = Path(__file__).resolve()
-    repo_root = this_file.parents[3]
-    workspace_root = repo_root.parent
-    candidate_paths = [
-        repo_root / "IsaacLab" / "source" / "isaaclab",
-        repo_root / "IsaacLab" / "source" / "isaaclab_tasks",
-        repo_root,
-        workspace_root / "IsaacLab" / "source" / "isaaclab",
-        workspace_root / "IsaacLab" / "source" / "isaaclab_tasks",
-    ]
-    for candidate in candidate_paths:
-        if candidate.is_dir():
-            candidate_str = str(candidate)
-            if candidate_str not in sys.path:
-                sys.path.append(candidate_str)
-
-
-_append_workspace_sources()
-
-from isaaclab.app import AppLauncher
+from isaaclab.app import launch_simulation
 from imitationlab.runners.launch_compat import add_launcher_args
 
 
@@ -120,17 +95,6 @@ parser.add_argument(
 )
 add_launcher_args(parser)
 args_cli = parser.parse_args()
-if args_cli.video:
-    args_cli.enable_cameras = True
-
-from imitationlab.data_tools.common.omniverse_eula import require_eula_answerable
-
-require_eula_answerable()
-
-app_launcher = AppLauncher(args_cli)
-simulation_app = app_launcher.app
-
-"""Rest everything follows."""
 
 import torch
 
@@ -141,6 +105,7 @@ from isaaclab.sensors import TiledCameraCfg
 from isaaclab.sim import SimulationContext
 from isaaclab.utils.configclass import configclass
 from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR
+from isaaclab_newton.renderers import NewtonWarpRendererCfg
 from isaaclab.utils.math import (
     axis_angle_from_quat,
     quat_from_matrix,
@@ -152,9 +117,11 @@ from imitationlab.envs.isaaclab.assets.robots.unitree import (
     UNITREE_G1_29DOF_URDF_REVOLUTE_JOINT_NAMES,
     UNITREE_G1_29DOF_XML_MOTOR_JOINT_NAMES,
     UNITREE_G1_WBT_29DOF_DATASET_JOINT_NAMES,
-    UNITREE_G1_29DOF_CFG as ROBOT_CFG,
+    UNITREE_G1_29DOF_CFG,
+    unitree_g1_29dof_usd_articulation_cfg,
 )
 
+ROBOT_CFG = unitree_g1_29dof_usd_articulation_cfg(UNITREE_G1_29DOF_CFG)
 UNITREE_G1_WBT_DEFAULT_REPO_ID = "unitreerobotics/G1_WBT_Brainco_Pickup_Pillow"
 UNITREE_G1_WBT_DEFAULT_STATE_FIELD = "action.robot_q_desired"
 UNITREE_G1_DEFAULT_ROOT_Z = float(ROBOT_CFG.init_state.pos[2])
@@ -260,16 +227,17 @@ class ReplayMotionsSceneCfg(InteractiveSceneCfg):
 
     lazy_sensor_update = not args_cli.video
 
-    ground = AssetBaseCfg(
-        prim_path="/World/defaultGroundPlane", spawn=sim_utils.GroundPlaneCfg()
-    )
-    sky_light = AssetBaseCfg(
-        prim_path="/World/skyLight",
-        spawn=sim_utils.DomeLightCfg(
-            intensity=750.0,
-            texture_file=f"{ISAAC_NUCLEUS_DIR}/Materials/Textures/Skies/PolyHaven/kloofendal_43d_clear_puresky_4k.hdr",
-        ),
-    )
+    if args_cli.video:
+        ground = AssetBaseCfg(
+            prim_path="/World/defaultGroundPlane", spawn=sim_utils.GroundPlaneCfg()
+        )
+        sky_light = AssetBaseCfg(
+            prim_path="/World/skyLight",
+            spawn=sim_utils.DomeLightCfg(
+                intensity=750.0,
+                texture_file=f"{ISAAC_NUCLEUS_DIR}/Materials/Textures/Skies/PolyHaven/kloofendal_43d_clear_puresky_4k.hdr",
+            ),
+        )
     robot: ArticulationCfg = ROBOT_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
     if args_cli.video:
         video_camera: TiledCameraCfg = TiledCameraCfg(
@@ -280,6 +248,7 @@ class ReplayMotionsSceneCfg(InteractiveSceneCfg):
                 convention="world",
             ),
             data_types=["rgb"],
+            renderer_cfg=NewtonWarpRendererCfg(),
             update_period=0,
             spawn=sim_utils.PinholeCameraCfg(
                 focal_length=24.0,
@@ -934,11 +903,20 @@ def run_simulator(
                     joint_pos[active_env_ids] = joint_pos_active
                     joint_vel[active_env_ids] = joint_vel_active
 
-                robot.write_root_state_to_sim(root_states)
-                robot.write_joint_state_to_sim(joint_pos, joint_vel)
-                # Propagate the newly written articulation state through PhysX before
-                # reading link transforms. Rendering alone can leave body transforms
-                # from the previous frame even though root and joint buffers are current.
+                # Update all coordinates before running forward kinematics once.
+                robot.write_root_link_pose_to_sim_index(
+                    root_pose=root_states[:, :7].contiguous(), skip_forward=True
+                )
+                robot.write_root_com_velocity_to_sim_index(
+                    root_velocity=root_states[:, 7:].contiguous(), skip_forward=True
+                )
+                robot.write_joint_position_to_sim_index(
+                    position=joint_pos, skip_forward=True
+                )
+                robot.write_joint_velocity_to_sim_index(
+                    velocity=joint_vel, skip_forward=True
+                )
+                robot.invalidate_state_mask()
                 sim.forward()
                 sim.render()
                 scene.update(sim.get_physics_dt())
@@ -967,7 +945,7 @@ def run_simulator(
                 log_data["body_ang_vel_w"][active_np, step] = body_ang_vel_np[active_np]
 
                 if video_camera is not None:
-                    rgb_frames = video_camera.data.output["rgb"]
+                    rgb_frames = video_camera.data.output["rgb"].torch
                     if rgb_frames.shape[-1] > 3:
                         rgb_frames = rgb_frames[..., :3]
                     rgb_frames_np = rgb_frames.detach().cpu().numpy()
@@ -1013,20 +991,23 @@ def run_simulator(
 
 def main() -> None:
     jobs = _load_jobs(Path(args_cli.jobs_json).expanduser().resolve())
-    sim_cfg = sim_utils.SimulationCfg(device=args_cli.device)
-    sim_cfg.dt = 1.0 / args_cli.output_fps
-    sim = SimulationContext(sim_cfg)
+    from isaaclab.sim.utils import use_stage
+    from isaaclab_newton.physics import NewtonCfg
+
+    sim_cfg = sim_utils.SimulationCfg(dt=1.0 / args_cli.output_fps, physics=NewtonCfg())
     scene_cfg = ReplayMotionsSceneCfg(num_envs=len(jobs), env_spacing=2.0)
-    scene = InteractiveScene(scene_cfg)
-    sim.reset()
-    print(f"[INFO] Setup complete for {len(jobs)} motion(s).")
-    run_simulator(sim=sim, scene=scene, jobs=jobs)
+    with launch_simulation((sim_cfg, scene_cfg), args_cli):
+        sim = SimulationContext(sim_cfg)
+        try:
+            with use_stage(sim.stage):
+                scene = InteractiveScene(scene_cfg, sim)
+                sim.register_interactive_scene(scene)
+                sim.reset()
+            print(f"[INFO] Setup complete for {len(jobs)} motion(s).")
+            run_simulator(sim=sim, scene=scene, jobs=jobs)
+        finally:
+            sim.close()
 
 
 if __name__ == "__main__":
     main()
-    # Isaac Sim shutdown can hang after offline batched export even after all NPZ files are written.
-    # This script is used as a one-shot data conversion job, so exit the process explicitly.
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os._exit(0)

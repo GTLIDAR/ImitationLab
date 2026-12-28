@@ -1,36 +1,4 @@
-"""Launcher helpers for the Isaac Lab ``develop`` API.
-
-``develop`` removed or moved four launcher tools that scripts in this repo use:
-
-- ``isaaclab_tasks.utils.add_launcher_args`` is now ``isaaclab.app.add_launcher_args``.
-  The new parser has no ``--headless`` and no ``--enable-cameras`` flag.
-  ``--headless`` is gone for good. ``enable_cameras`` is still a launcher key
-  that Kit reads (see :func:`add_launcher_args`).
-- ``isaaclab_tasks.utils.compute_kit_requirements`` is gone. Use
-  ``isaaclab.app.validate_launch``.
-- ``isaaclab_tasks.utils.hydra.hydra_task_config`` is gone. Use
-  ``isaaclab_tasks.utils.resolve_task_config``.
-- ``gym.wrappers.RecordVideo`` does not record any more. The env records video
-  itself from ``env_cfg.video_recorders``.
-
-This module keeps one repo-owned wrapper for each tool. A call site then
-changes by one import, not by a rewrite. The module targets ``develop`` only.
-
-This module lives in ``imitationlab.runners``, not in ``imitationlab.envs``.
-Importing the task package ``imitationlab.envs.isaaclab.tasks`` registers every
-task. That import loads ``pxr`` from the pip wheel. Kit must start before any
-``pxr`` import, or Kit fails to load its own USD extensions. A script needs
-``add_launcher_args`` before it starts Kit, so the helper must stay outside the
-env package. Keep this module import-light.
-
-Every Isaac Lab import in this module is lazy, and importing the module does
-not start Omniverse Kit. ``add_launcher_args`` does import ``isaacsim`` through
-``isaaclab.app``. That import loads the Kit kernel but does not start an app,
-and the strict kit-less import guard (``imitationlab.runners.runtime_bootstrap``)
-blocks that import, which Isaac Lab accepts. Only
-``isaaclab.app.launch_simulation`` starts Kit, and only when the config needs
-it.
-"""
+"""Standalone simulation, launch flags and Isaac Lab video helpers."""
 
 from __future__ import annotations
 
@@ -38,11 +6,9 @@ import argparse
 import functools
 import importlib.util
 import math
-import os
 import re
 import sys
 import time
-import traceback
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -52,47 +18,37 @@ from imitationlab.cli_args import kebab_options
 __all__ = [
     "add_launcher_args",
     "attach_video_recorder",
+    "headless_visualizer_cfg",
     "hydra_task_config",
-    "needs_kit",
-    "run_then_close",
+    "launch_task",
 ]
 
-_NEWTON_GL_SOURCE = "viz:newton_gl"
+_NEWTON_GL_SOURCE = "visualizer:newton_gl"
 """Video source for a headless Newton GL visualizer: no Kit and no scene camera."""
+_NEWTON_RTX_SOURCE = "visualizer:newton_rtx"
+"""Video source for Newton's path tracer: materials, textures and soft shadows."""
+VIDEO_RENDERERS = ("gl", "rtx")
+_RTX_RENDER_SETTINGS = {
+    # Converge each frame and denoise it: a clip, not an interactive view.
+    "omni:rtx:pt:samplesPerPixel": ("UInt", 16),
+    "omni:rtx:pt:denoising:enabled": ("Bool", True),
+}
 
 DEFAULT_CLIP_PREFIX = "clip"
 """Default clip file prefix of ``VideoRecorderCfg``: ``clip_0000.mp4``, ``clip_0001.mp4``."""
+
+_LEGACY_CLIP_PREFIX = "rl-video"
+"""Prefix of ``gym.wrappers.RecordVideo`` when it had no ``name_prefix``: ``rl-video-step-0.mp4``."""
 
 _CLIP_PREFIX_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 """Allowed clip prefix: a plain file name part, so a prefix cannot leave the video directory."""
 
 
 def add_launcher_args(parser: argparse.ArgumentParser) -> None:
-    """Add the Isaac Lab launcher arguments, and keep the old launcher flags.
-
-    Calls ``isaaclab.app.add_launcher_args``. Then registers ``--headless`` and
-    ``--enable-cameras`` as hidden flags. ``develop`` removed both flags. About
-    60 launcher lines (pixi tasks, campaign scripts, subprocess commands) still
-    pass them, and an unknown flag would otherwise reach Hydra and stop the run.
-    The two flags are not equal:
-
-    - ``--headless`` is ignored. ``develop`` chooses headless mode from
-      ``--visualizer`` and the ``HEADLESS`` environment variable.
-    - ``--enable-cameras`` is still honored when Kit starts. The flag sets the
-      ``enable_cameras`` launcher key, and the Kit launcher reads that key to
-      choose the rendering experience and the offscreen render path. This costs
-      startup time and GPU memory. It has no effect when Kit does not start (for
-      example a Newton run without a Kit source). ``launch_simulation`` also sets
-      the key by itself when the config has a Kit camera, a Kit streaming view,
-      or a Kit video recorder.
-
-    A script that already defines one of these flags keeps its own definition.
-    Define the script flag before this call; a later definition conflicts.
-    """
+    """Accept historical headless argv while the config selects renderers."""
     from isaaclab.app import add_launcher_args as _add_launcher_args
 
     _add_launcher_args(parser)
-    # Isaac Lab declares ``--kit_args`` in snake case.
     kebab_options(parser)
     for flag, default in (("--headless", True), ("--enable-cameras", False)):
         try:
@@ -103,27 +59,28 @@ def add_launcher_args(parser: argparse.ArgumentParser) -> None:
             pass  # the script already defines this flag
 
 
-def needs_kit(env_cfg: Any, args: argparse.Namespace | dict | None) -> bool:
-    """Return whether the launch of ``env_cfg`` with ``args`` starts Kit.
+def launch_task(env_cfg: Any, args: argparse.Namespace | dict | None = None):
+    """Finish scene and term selection after CLI, shard and recorder edits."""
+    from isaaclab.app import launch_simulation
 
-    Asks ``isaaclab.app.validate_launch``, the step ``launch_simulation`` runs
-    to choose its runtimes, and returns whether it names any component that
-    needs Kit: Isaac Sim PhysX physics, a Kit renderer camera, the Kit
-    visualizer or a Kit video source, an explicit ``experience``,
-    livestreaming, or ``require_kit``.
+    if hasattr(env_cfg, "resolve"):
+        env_cfg.resolve()
+    if getattr(args, "assert_kitless", False):
+        assert_standalone(env_cfg)
+    return launch_simulation(env_cfg, args)
 
-    Warning:
-        ``validate_launch`` changes its inputs in place. It applies a
-        ``physics`` selector from ``args``, resolves automatic PhysX and RTX
-        placeholders in ``env_cfg``, expands visualizer declarations, rewrites
-        the source of each video recorder, and writes derived launcher keys
-        such as ``enable_cameras`` back into ``args``. A second call gives the
-        same result.
-    """
-    from isaaclab.app import validate_launch
 
-    _, kit_sources = validate_launch(env_cfg, args)
-    return bool(kit_sources)
+def assert_standalone(env_cfg: Any) -> None:
+    """Check the Newton selection and imported runtime for --assert-kitless."""
+    from isaaclab_newton.physics import NewtonCfg
+
+    if not isinstance(env_cfg.sim.physics, NewtonCfg):
+        raise RuntimeError("--assert-kitless requires Newton physics.")
+    loaded = sorted(
+        name for name in sys.modules if name in ("isaacsim", "carb", "omni.kit")
+    )
+    if loaded:
+        raise RuntimeError(f"Unexpected Kit imports: {loaded}")
 
 
 def hydra_task_config(task_name: str, agent_cfg_entry_point: str | None) -> Callable:
@@ -185,20 +142,31 @@ def _retire_stale_clips(
     """Rename the clips of earlier runs that have this prefix, so no ``*.mp4`` pattern finds them.
 
     ``VideoRecorder`` never overwrites: it numbers a new clip ``max(existing) + 1``.
-    A reused directory would therefore keep the old clips next to the new ones, and a reader that
+    The old ``RecordVideo`` wrapper reused one file name. A reused directory
+    would therefore keep the old clips next to the new ones, and a reader that
     takes the first ``*.mp4`` (even one that searches subdirectories) could
     report a stale clip. This function appends ``.superseded-<time>`` to each old
     file name. The data stays on disk. Nothing is deleted.
 
-    Only the clips of this prefix are retired (``<prefix>_*.mp4``). Several
-    runs may therefore share one directory, each with its own prefix, and keep
-    every clip. Files of other prefixes stay as they are.
+    Only the clips of this prefix are retired: ``<prefix>_*.mp4`` from the
+    Isaac Lab recorder, and the file name that ``RecordVideo`` gave the same
+    prefix (``<prefix>-step-*.mp4``, or ``rl-video-step-*.mp4`` for the default
+    prefix). Several runs may therefore share one directory, each with its own
+    prefix, and keep every clip. Files of other prefixes stay as they are.
 
     Returns:
         The new paths of the renamed files.
     """
+    legacy_prefix = (
+        _LEGACY_CLIP_PREFIX
+        if output_filename_prefix == DEFAULT_CLIP_PREFIX
+        else output_filename_prefix
+    )
     # Match the index exactly: prefix "ours" must not take "ours_full_0000.mp4".
-    own_clip = re.compile(rf"{re.escape(output_filename_prefix)}_\d{{4,}}\.mp4")
+    own_clip = re.compile(
+        rf"{re.escape(output_filename_prefix)}_\d{{4,}}\.mp4"
+        rf"|{re.escape(legacy_prefix)}-step-\d+\.mp4"
+    )
     stale = sorted(
         path
         for path in out_dir.glob("*.mp4")
@@ -220,11 +188,14 @@ def attach_video_recorder(
     video_length: int,
     video_interval: int,
     output_filename_prefix: str = DEFAULT_CLIP_PREFIX,
-    window_width: int = 1280,
-    window_height: int = 720,
+    renderer: str = "gl",
     **camera_kwargs: Any,
 ) -> Path:
-    """Record video from a headless Newton GL visualizer; return the output directory.
+    """Record video from a headless Newton visualizer; return the output directory.
+
+    ``renderer`` picks the Newton GL rasterizer (``gl``: fast, one flat color per
+    shape) or Newton's path tracer (``rtx``: the assets' materials, textures and
+    soft shadows under the scene's own lights, several times slower per frame).
 
     Replaces ``render_mode="rgb_array"`` with ``gym.wrappers.RecordVideo``. Call
     it on ``env_cfg`` before ``gym.make``. The env then records inside its
@@ -241,30 +212,26 @@ def attach_video_recorder(
     this, every run would write ``clip_0000.mp4`` and retire the clip of the
     run before it.
 
-    Call order. The recorder source is ``viz:newton_gl``. It needs neither Kit
-    nor a scene camera, so the call is valid before ``launch_simulation`` and
-    inside its ``with`` block. ``train_impl.py`` calls it inside the block, and
-    the AppLauncher-based evaluators call it after Kit has started. Both orders
-    ran in the 2026-10-07 smokes. The launcher decides whether to start Kit
-    from the config it scans, so a recorder whose source needs Kit (``viz:kit``
-    or ``sensor:...`` set directly on ``env_cfg.video_recorders``, not by this
-    function) must be on the config before ``launch_simulation``. In every case
-    the call must come before ``gym.make``, and after ``env_cfg.scene.num_envs``
-    is set.
+    Set the world count first, then attach the recorder before launch so the
+    launcher sees all visualizers and the scene needs only one initialization.
 
-    The function replaces ``env_cfg.video_recorders`` and the Newton GL backend
-    of ``env_cfg.sim.visualizer_cfgs``, and adds one headless Newton GL
-    visualizer for the recorder. Other backends, and declarations that name no
-    backend, stay. ``--visualizer newton_gl`` then opens a separate windowed
-    viewer next to the headless one.
+    The function replaces ``env_cfg.video_recorders``
+    and the ``newton_gl`` entry of ``env_cfg.sim.visualizer_cfgs``. Entries of
+    other visualizer types stay. ``launch_simulation`` runs that visualizer
+    headless, even when ``--visualizer`` selects it.
 
     The camera defaults to a static bird view: window 1280 x 720, ``eye`` (11, 11,
     7), ``lookat`` (0, 0, 0.8). It shows a 4 x 4 block of environments near the grid
     center, or all environments when there are 16 or fewer. Set
-    ``env_cfg.scene.num_envs`` first. ``window_width`` and ``window_height`` set
-    the frame size. ``camera_kwargs`` go to ``VisualizerCfg`` and override the
-    other defaults, for example ``eye=...``, ``lookat=...`` or
+    ``env_cfg.scene.num_envs`` first. ``camera_kwargs`` go to
+    :func:`headless_visualizer_cfg` and
+    override these defaults, for example ``eye=...``, ``lookat=...``,
+    ``window_width=...``, ``window_height=...``, ``show_collision=True`` or
     ``visible_env_indices=[...]``. ``headless`` is always ``True``.
+
+    An ``rtx`` recorder must be attached before
+    ``launch_simulation``: the launch turns the RTX viewer's camera into a scene
+    camera, and a viewer added inside the ``with`` block has none.
 
     Note:
         The env must call ``recorder.step()`` for every entry of
@@ -279,30 +246,30 @@ def attach_video_recorder(
         video_interval: Env steps between clip starts, or ``0`` for one clip.
         output_filename_prefix: File name prefix of the clips. A plain name part
             of letters, digits, ``.``, ``_`` and ``-``.
-        window_width: Frame width in pixels.
-        window_height: Frame height in pixels.
-        **camera_kwargs: Extra ``VisualizerCfg`` fields.
+        **camera_kwargs: Extra visualizer fields (see :func:`headless_visualizer_cfg`).
 
     Returns:
         The absolute output directory. Print it, with the clip names, when the
         evaluation finishes: the retained video path must be visible on stdout.
 
     Raises:
-        ImportError: If ``moviepy`` is missing. The pixi ``isaaclab``
-            environment installs ``moviepy<2`` through the ``video`` extra of
-            ``isaaclab``.
+        ImportError: If ``moviepy`` (``<2``) is missing.
         ValueError: If a clip timing value is out of range, or the prefix is not
             a plain name part.
     """
     if importlib.util.find_spec("moviepy") is None:
         raise ImportError(
-            "Video recording needs moviepy<2. Add the 'video' extra to the "
-            "isaaclab dependency in pixi.toml and run `pixi install -e isaaclab`."
+            "Video recording needs moviepy<2 (Isaac Lab's 'video' extra); the "
+            "Isaac Lab environment must include this dependency."
         )
 
     from isaaclab.envs.utils.video_recorder_cfg import VideoRecorderCfg
-    from isaaclab.visualizers.visualizer_cfg import VisualizerCfg, WindowCfg
-    from isaaclab_visualizers.newton import NewtonGLBackendCfg
+
+    if renderer not in VIDEO_RENDERERS:
+        raise ValueError(
+            f"renderer must be one of {VIDEO_RENDERERS}, got {renderer!r}."
+        )
+    rtx = renderer == "rtx"
 
     if not _CLIP_PREFIX_PATTERN.fullmatch(output_filename_prefix):
         raise ValueError(
@@ -313,7 +280,7 @@ def attach_video_recorder(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     recorder_cfg = VideoRecorderCfg(
-        source=_NEWTON_GL_SOURCE,
+        source=_NEWTON_RTX_SOURCE if rtx else _NEWTON_GL_SOURCE,
         output_dir=str(out_dir),
         video_length=int(video_length),
         video_interval=int(video_interval),
@@ -324,64 +291,153 @@ def attach_video_recorder(
 
     num_envs = int(getattr(env_cfg.scene, "num_envs", 16) or 16)
     visualizer_kwargs: dict[str, Any] = {
-        "window": WindowCfg(size=(int(window_width), int(window_height))),
+        "window_width": 1280,
+        "window_height": 720,
         "eye": (11.0, 11.0, 7.0),
         "lookat": (0.0, 0.0, 0.8),
         "visible_env_indices": _center_env_block(num_envs),
-        # A headless capture needs no stream panel and no live plots.
-        "streaming_view": False,
-        "enable_live_plots": False,
         **camera_kwargs,
-        "headless": True,
     }
+    if rtx:
+        # The scene USD owns the lighting; the settings converge and denoise each frame.
+        visualizer_cfg = headless_visualizer_cfg(
+            "rtx", render_settings=dict(_RTX_RENDER_SETTINGS), **visualizer_kwargs
+        )
+    else:
+        # A headless capture needs no stream panel and no live plots.
+        visualizer_cfg = headless_visualizer_cfg(
+            "gl", streaming_view=False, enable_live_plots=False, **visualizer_kwargs
+        )
+    own_type = getattr(visualizer_cfg, "backend", visualizer_cfg).visualizer_type
     existing = env_cfg.sim.visualizer_cfgs
     if existing is None:
         existing = []
     elif not isinstance(existing, list):
         existing = [existing]
-    env_cfg.sim.visualizer_cfgs = _without_newton_gl(existing) + [
-        VisualizerCfg(backend=NewtonGLBackendCfg(), **visualizer_kwargs)
+    kept = [
+        rest for cfg in existing if (rest := _without_type(cfg, own_type)) is not None
     ]
+    env_cfg.sim.visualizer_cfgs = kept + [visualizer_cfg]
     env_cfg.video_recorders = [recorder_cfg]
+    load_visual_meshes(env_cfg)
     return out_dir
 
 
-def _without_newton_gl(visualizer_cfgs: list[Any]) -> list[Any]:
-    """Drop the Newton GL backend from each visualizer declaration.
+def headless_visualizer_cfg(
+    renderer: str = "gl",
+    *,
+    window_width: int | None = None,
+    window_height: int | None = None,
+    **fields: Any,
+) -> Any:
+    """A headless Newton GL (``gl``) or RTX (``rtx``) ``VisualizerCfg``.
 
-    A declaration may name one backend or a list of them. One left with no
-    backend is dropped; one that never named a backend only holds settings and
-    stays.
+    ``window_width`` / ``window_height`` set ``window.size`` (the frame size of a
+    recording; the other one keeps ``WindowCfg``'s default). Each other field
+    goes to ``VisualizerCfg`` (``eye``, ``lookat``, ``visible_env_indices``,
+    ``streaming_view`` ...) or to the backend config that declares it
+    (``show_collision``, ``render_settings`` ...). ``headless`` is always
+    ``True``.
+
+    Raises:
+        TypeError: For a field that neither config declares.
+        ValueError: If ``renderer`` is not ``gl`` or ``rtx``.
     """
-    kept: list[Any] = []
-    for cfg in visualizer_cfgs:
-        backends = cfg.backend if isinstance(cfg.backend, list) else [cfg.backend]
-        if not backends:
-            kept.append(cfg)
+    from dataclasses import fields as dataclass_fields
+
+    if renderer not in VIDEO_RENDERERS:
+        raise ValueError(
+            f"renderer must be one of {VIDEO_RENDERERS}, got {renderer!r}."
+        )
+    from isaaclab.visualizers.visualizer_cfg import VisualizerCfg, WindowCfg
+    from isaaclab_visualizers.newton import NewtonGLBackendCfg
+
+    backend_cls = NewtonGLBackendCfg
+    view_names = {f.name for f in dataclass_fields(VisualizerCfg)} - {"backend"}
+    backend_names = {f.name for f in dataclass_fields(backend_cls)} - {
+        "class_type",
+        "visualizer_type",
+    }
+    view: dict[str, Any] = {"headless": True}
+    if window_width is not None or window_height is not None:
+        if "window" in fields:
+            raise TypeError("Pass either window or window_width / window_height.")
+        default_width, default_height = WindowCfg().size
+        view["window"] = WindowCfg(
+            size=(
+                int(default_width if window_width is None else window_width),
+                int(default_height if window_height is None else window_height),
+            )
+        )
+    backend: dict[str, Any] = {}
+    if renderer == "rtx":
+        backend["initial_renderer"] = "rtx"
+    for name, value in fields.items():
+        if name == "headless":
             continue
-        others = [
-            backend for backend in backends if backend.visualizer_type != "newton_gl"
-        ]
-        if len(others) == len(backends):
-            kept.append(cfg)
-        elif others:
-            kept.append(cfg.replace(backend=others if len(others) > 1 else others[0]))
-    return kept
+        if name in view_names:
+            view[name] = value
+        elif name in backend_names:
+            backend[name] = value
+        elif (
+            renderer == "rtx"
+            and name == "render_settings"
+            and "rtx_render_settings" in backend_names
+            and "rtx_render_settings" not in fields
+        ):
+            backend["rtx_render_settings"] = value
+        else:
+            raise TypeError(
+                f"{name!r} is not a field of VisualizerCfg or {backend_cls.__name__}."
+            )
+    return VisualizerCfg(backend=backend_cls(**backend), **view)
 
 
-def run_then_close(main: Callable[[], object], close: Callable[[], object]) -> None:
-    """Run an entrypoint's ``main``, then ``close`` (``simulation_app.close``).
+def _visualizer_types(cfg: Any) -> set[str | None]:
+    """The visualizer types a ``sim.visualizer_cfgs`` entry declares.
 
-    Kit's ``close()`` ends the process itself with exit code 0, so no code after it
-    runs, and a crash would look like a pass to any caller that reads ``$?``. When
-    ``main`` raises, this prints the traceback, flushes both streams and leaves with
-    exit code 1 before ``close``.
+    The type lives on the backend, which may be a list (one viewer per backend)
+    or empty (shared settings only).
     """
-    try:
-        main()
-    except BaseException:  # noqa: BLE001 - every failure must reach the exit code
-        traceback.print_exc(file=sys.stderr)
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os._exit(1)
-    close()
+    backend = getattr(cfg, "backend", cfg)
+    backends = backend if isinstance(backend, list) else [backend]
+    return {
+        getattr(backend, "visualizer_type", None) for backend in backends if backend
+    }
+
+
+def _without_type(cfg: Any, visualizer_type: str | None) -> Any:
+    """``cfg`` without its ``visualizer_type`` viewer, or None when nothing is left.
+
+    A declaration with several backends keeps its other backends; one without
+    any backend (shared settings only) is kept as it is.
+    """
+    if visualizer_type not in _visualizer_types(cfg):
+        return cfg
+    backend = getattr(cfg, "backend", None)
+    if isinstance(backend, list):
+        rest = [
+            b for b in backend if getattr(b, "visualizer_type", None) != visualizer_type
+        ]
+        return cfg.replace(backend=rest) if rest else None
+    return None
+
+
+def load_visual_meshes(env_cfg: Any) -> None:
+    """Make Newton import the assets' visual meshes, so a video shows the robot.
+
+    Newton imports visual-only meshes only when it thinks the run renders, and it
+    decides that before a recorder's visualizer exists. Without them the video
+    draws the collision shapes (convex hulls) instead of the robot. Every physics
+    preset of ``env_cfg.sim.physics`` that has the switch turns it on.
+    """
+    physics = getattr(env_cfg.sim, "physics", None)
+    if physics is None:
+        return
+    presets = (
+        [physics]
+        if hasattr(physics, "load_visual_shapes")
+        else [p for p in vars(physics).values() if hasattr(p, "load_visual_shapes")]
+    )
+    for preset in presets:
+        preset.load_visual_shapes = True

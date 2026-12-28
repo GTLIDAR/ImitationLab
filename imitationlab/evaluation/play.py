@@ -2,13 +2,10 @@
 
 """Script to play a checkpoint of a PPO agent."""
 
-"""Launch Isaac Sim Simulator first."""
-
 import argparse
 import sys
 
-from isaaclab.app import AppLauncher
-from imitationlab.runners.launch_compat import add_launcher_args
+from imitationlab.runners.launch_compat import add_launcher_args, launch_task
 
 # add argparse arguments
 parser = argparse.ArgumentParser(
@@ -22,12 +19,6 @@ parser.add_argument(
     type=int,
     default=200,
     help="Length of the recorded video (in steps).",
-)
-parser.add_argument(
-    "--disable-fabric",
-    action="store_true",
-    default=False,
-    help="Disable fabric and use USD I/O operations.",
 )
 parser.add_argument(
     "--num-envs", type=int, default=None, help="Number of environments to simulate."
@@ -73,11 +64,7 @@ args_cli, hydra_args = parser.parse_known_args()
 
 # clear out sys.argv for Hydra
 sys.argv = [sys.argv[0]] + hydra_args
-# launch omniverse app
-app_launcher = AppLauncher(args_cli)
-simulation_app = app_launcher.app
 
-"""Rest everything follows."""
 
 import os
 import random
@@ -125,14 +112,9 @@ def main(
     # Same binding as training: the environment's command interface decides the
     # agent's input keys, so a checkpoint is replayed against the contract it
     # was trained on.
-    from imitationlab.envs.isaaclab.tasks.manager_based.imitation.command_interface import (
-        bind_command_interface,
-    )
+    from imitationlab.runners.env_binding import bind_env_config
 
-    if bind_command_interface(agent_cfg, env_cfg) is None:
-        sync_input_keys = getattr(agent_cfg, "sync_input_keys", None)
-        if callable(sync_input_keys):
-            sync_input_keys()
+    bind_env_config(agent_cfg, env_cfg)
 
     # randomly sample a seed if seed = -1
     if args_cli.seed == -1:
@@ -184,85 +166,86 @@ def main(
         print(f"[INFO] Recording videos during play to: {video_capture.directory}")
 
     # create isaac environment
-    env = gym.make(args_cli.task, cfg=env_cfg)
+    with launch_task(env_cfg, args_cli):
+        env = gym.make(args_cli.task, cfg=env_cfg)
+        sim = env.unwrapped.sim
 
-    if isinstance(env.unwrapped, DirectMARLEnv):
-        raise NotImplementedError(
-            "DirectMARLEnv is not supported for ImitationLab play."
-        )
-
-    env = IsaacLabWrapper(env)
-    env = attach_terminal_obs_reader(env)
-    env = TransformedEnv(
-        base_env=env,
-        transform=Compose(
-            RewardSum(),
-            StepCounter(1000),
-            RewardClipping(-10.0, 5.0),
-        ),
-    )
-
-    # create agent and load checkpoint
-    agent_class = ALGORITHM_CLASS_MAP[args_cli.algorithm]
-    agent = agent_class(env=env, config=agent_cfg)
-
-    print(f"[INFO] Loading checkpoint: {checkpoint_path}")
-    agent.load_model(checkpoint_path)
-
-    # switch to eval / inference mode
-    collector_policy = getattr(agent, "deployment_policy", None)
-    if collector_policy is None:
-        collector_policy = agent.collector_policy
-
-    collector_policy.eval()
-
-    dt = getattr(env, "step_dt", None)
-    if dt is None:
-        # fall back: try to get it from the unwrapped env
-        base = env
-        while hasattr(base, "env") or hasattr(base, "base_env"):
-            base = getattr(base, "env", None) or getattr(base, "base_env", None)
-            if base is None:
-                break
-            if hasattr(base, "step_dt"):
-                dt = base.step_dt
-                break
-
-    # reset environment
-    td = env.reset()
-    timestep = 0
-    print("[INFO] Starting inference loop. Press Ctrl+C to stop.")
-
-    # simulate environment
-    while simulation_app.is_running():
-        start_time = time.time()
-        with (
-            torch.inference_mode(),
-            set_exploration_type(InteractionType.DETERMINISTIC),
-        ):
-            td = collector_policy(td)
-            td = env.step(td)
-            td = step_mdp(
-                td, exclude_reward=True, exclude_done=False, exclude_action=True
+        if isinstance(env.unwrapped, DirectMARLEnv):
+            raise NotImplementedError(
+                "DirectMARLEnv is not supported for ImitationLab play."
             )
 
-        timestep += 1
-        if args_cli.video and timestep >= args_cli.video_length:
-            break
+        env = IsaacLabWrapper(env)
+        env = attach_terminal_obs_reader(env)
+        env = TransformedEnv(
+            base_env=env,
+            transform=Compose(
+                RewardSum(),
+                StepCounter(1000),
+                RewardClipping(-10.0, 5.0),
+            ),
+        )
 
-        # time delay for real-time evaluation
-        if args_cli.real_time and dt is not None:
-            sleep_time = dt - (time.time() - start_time)
-            if sleep_time > 0:
-                time.sleep(sleep_time)
+        # create agent and load checkpoint
+        agent_class = ALGORITHM_CLASS_MAP[args_cli.algorithm]
+        agent = agent_class(env=env, config=agent_cfg)
 
-    # close the simulator
-    env.close()
-    if video_capture is not None:
-        # ``env.close()`` writes the last clip. Print every retained path.
-        video_capture.report()
+        print(f"[INFO] Loading checkpoint: {checkpoint_path}")
+        agent.load_model(checkpoint_path)
+
+        # switch to eval / inference mode
+        collector_policy = getattr(agent, "deployment_policy", None)
+        if collector_policy is None:
+            collector_policy = agent.collector_policy
+
+        collector_policy.eval()
+
+        dt = getattr(env, "step_dt", None)
+        if dt is None:
+            # fall back: try to get it from the unwrapped env
+            base = env
+            while hasattr(base, "env") or hasattr(base, "base_env"):
+                base = getattr(base, "env", None) or getattr(base, "base_env", None)
+                if base is None:
+                    break
+                if hasattr(base, "step_dt"):
+                    dt = base.step_dt
+                    break
+
+        # reset environment
+        td = env.reset()
+        timestep = 0
+        print("[INFO] Starting inference loop. Press Ctrl+C to stop.")
+
+        # simulate environment
+        while sim.is_running():
+            start_time = time.time()
+            with (
+                torch.inference_mode(),
+                set_exploration_type(InteractionType.DETERMINISTIC),
+            ):
+                td = collector_policy(td)
+                td = env.step(td)
+                td = step_mdp(
+                    td, exclude_reward=True, exclude_done=False, exclude_action=True
+                )
+
+            timestep += 1
+            if args_cli.video and timestep >= args_cli.video_length:
+                break
+
+            # time delay for real-time evaluation
+            if args_cli.real_time and dt is not None:
+                sleep_time = dt - (time.time() - start_time)
+                if sleep_time > 0:
+                    time.sleep(sleep_time)
+
+        # close the simulator
+        env.close()
+        if video_capture is not None:
+            # ``env.close()`` writes the last clip. Print every retained path.
+            video_capture.report()
 
 
 if __name__ == "__main__":
     main()
-    simulation_app.close()

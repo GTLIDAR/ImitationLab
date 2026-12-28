@@ -3,16 +3,11 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Make a cross-backend probe a controlled comparison, or fail loudly.
+"""Randomization profiles of an evaluation config.
 
-Two Isaac Lab physics backends can only be compared when the *only* thing that
-differs between the two processes is the solver. Every probe in this repo
-therefore has to pin the same reference start frame, the same trajectory
-assignment, and the same (absent) randomization on both sides.
-
-:func:`pin_reference_start` writes the reference channel's selection
-(``command_interface.reference.selection``) and raises on a config without one,
-so the failure mode is a traceback rather than a plausible number.
+A comparison between two runs is only controlled when both keep the same
+randomization. :func:`apply_randomization_profile` edits an env config's event
+terms accordingly; the evaluator maps the same profiles onto the G1 switches.
 """
 
 from __future__ import annotations
@@ -22,8 +17,6 @@ from typing import Any
 __all__ = [
     "RANDOMIZATION_PROFILES",
     "apply_randomization_profile",
-    "describe_reference_selection",
-    "pin_reference_start",
 ]
 
 RANDOMIZATION_PROFILES = ("none", "startup", "reset", "no_push", "all")
@@ -46,85 +39,6 @@ _STARTUP_EVENT_NAMES = (
 )
 
 _POSE_KEYS = ("x", "y", "z", "roll", "pitch", "yaw")
-
-
-def _selection_cfg(env_cfg: Any) -> Any | None:
-    """The reference-selection config, with any preset collapsed.
-
-    Returns ``None`` when the config has no command-interface reference channel.
-    """
-    interface = getattr(env_cfg, "command_interface", None)
-    reference = getattr(interface, "reference", None)
-    selection = getattr(reference, "selection", None)
-    if selection is None:
-        return None
-    # `PresetCfg` alternatives are collapsed by `CommandInterfaceCfg.resolve()`,
-    # which has not run yet at probe-configuration time. Walk to `.default`
-    # ourselves rather than importing Isaac Lab: this module is imported by the
-    # default (Isaac-free) Pixi environment's tests.
-    seen = 0
-    while not hasattr(selection, "start_mode"):
-        selection = getattr(selection, "default", None)
-        seen += 1
-        if selection is None or seen > 8:
-            return None
-    return selection
-
-
-def pin_reference_start(env_cfg: Any, *, start_frame: int = 0) -> str:
-    """Pin every environment to the same trajectory schedule and start frame.
-
-    Returns the name of the surface that was written (``"command_interface"``)
-    so a probe can record which contract it exercised.
-
-    Raises:
-        TypeError: the config has no reference selection. Silence here is what
-            produced uncontrolled backend comparisons before, so an
-            unrecognized config is an error, never a no-op.
-    """
-    start_frame = int(start_frame)
-    if start_frame < 0:
-        raise ValueError(f"start_frame must be >= 0, got {start_frame}.")
-
-    selection = _selection_cfg(env_cfg)
-    if selection is not None:
-        # `round_robin` assigns trajectory ranks from the environment index, so
-        # environment i tracks the same motion on both backends. `random` would
-        # draw from an RNG the two processes consume at different points.
-        selection.schedule = "round_robin"
-        selection.custom_fn = None
-        selection.start_mode = "fixed"
-        selection.start_frame = start_frame
-        selection.full_trajectory = False
-        env_cfg.command_interface.reference.selection = selection
-        return "command_interface"
-
-    raise TypeError(
-        f"{type(env_cfg).__name__} exposes no "
-        "`command_interface.reference.selection`, so the reference start frame "
-        "cannot be pinned. A cross-backend probe must not run against a config "
-        "whose reset sampling it cannot control."
-    )
-
-
-def describe_reference_selection(env_cfg: Any) -> dict[str, Any]:
-    """Record the reset-sampling settings a probe actually ran with.
-
-    Written into the probe's output so a later reader can tell a pinned run
-    from an uncontrolled one without re-deriving it from the launch command.
-    """
-    selection = _selection_cfg(env_cfg)
-    if selection is not None:
-        return {
-            "surface": "command_interface",
-            "schedule": str(selection.schedule),
-            "start_mode": str(selection.start_mode),
-            "start_frame": int(selection.start_frame),
-            "random_step_min": int(selection.random_step_min),
-            "random_step_max": int(selection.random_step_max),
-            "full_trajectory": bool(selection.full_trajectory),
-        }
-    return {"surface": None}
 
 
 def apply_randomization_profile(env_cfg: Any, profile: str) -> dict[str, bool]:

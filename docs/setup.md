@@ -6,7 +6,8 @@ running the code for the first time, on a workstation or a cluster node. The
 environment.
 
 Run all commands from the repository root. Pixi installs ImitationLab in
-editable mode and installs Isaac Lab from a pinned Git revision. The
+editable mode. The simulation environment includes [Isaac Lab 3.1.0](provenance.md),
+standalone Newton 1.10.0.dev0, MuJoCo Warp 4.1 and Warp 1.20.1. The
 `imitationlab` command provides the data, pretrain, train, evaluate, and
 export workflows.
 
@@ -15,7 +16,7 @@ export workflows.
 | Requirement | Details |
 | --- | --- |
 | Operating system | Linux x86-64. The Isaac Lab environment targets glibc 2.35 or newer |
-| GPU | Training requires an NVIDIA GPU and a driver compatible with the CUDA 13.0 PyTorch build |
+| GPU | Training requires an NVIDIA GPU and a driver compatible with the CUDA 13.2 PyTorch build |
 | Pixi | [Pixi](https://pixi.sh/latest/installation/) 0.83 or newer |
 | Disk | Several tens of gigabytes for the simulation stack and package cache |
 
@@ -100,7 +101,7 @@ pixi run -e steel-metal imitationlab evaluate --checkpoint outputs/steel-g1 \
 ```
 
 For transfer learning, download the released explicit policy and pass
-`--init-from` to the same trainer. This restores the actor, world model, and
+`--init-from` to the same trainer. This restores the actor, dynamics model, and
 critic from a full checkpoint and starts a fresh optimizer and training clock.
 A policy-only milestone restores the actor and gives the new dynamics model
 64 training iterations before the first actor update. The checkpoint records
@@ -129,7 +130,7 @@ task tensors to the CPU while physics continues on Metal.
 The m6-24gb profile enables two options that shorten an iteration. `--compile` turns
 the rollout steps and the functions around them into fused Metal kernels;
 the first iterations wait about ten seconds for the compiler. `--overlap-env-step`
-runs each update while the solver computes a physics step: the world-model
+runs each update while the solver computes a physics step: the dynamics
 update beside one step, the actor and critic update beside the next. An update
 then samples the replay without the outcome of the step it runs beside.
 Together they took the 1,024-environment recipe from 0.39 to 0.19 seconds per
@@ -140,10 +141,10 @@ explicit pathwise actor-critic updates. With both MLX backends, imagination read
 the updated dynamics directly. Collection receives the live policy and its
 exponential moving average each iteration. Full checkpoints contain native
 PyTorch model and optimizer states. Select the backends independently with
-`--world-model-backend` and `--actor-critic-backend` (`torch` or `mlx`).
-`--batch-size` sets both training batch sizes. Use `--wm-batch-size` and
+`--dynamics-backend` and `--actor-critic-backend` (`torch` or `mlx`).
+`--batch-size` sets both training batch sizes. Use `--dynamics-batch-size` and
 `--imagine-batch` to set them independently. Dotlist overrides take precedence.
-Use `wm.bf16=true` for bfloat16 linear layers. DiffSR, SVG and latent policies
+Use `agent.mbrl.bf16=true` for bfloat16 linear layers. DiffSR, SVG and latent policies
 use the PyTorch actor-critic. `--compile` also compiles the training environment's
 fixed-shape post-step reward, termination and proprioception.
 
@@ -157,7 +158,7 @@ On macOS the public launcher selects Steel Metal. Use `--policy diffsr` or
 requires `--no-overlap-env-step`. For latent commands, pass `--interface fsq`
 or `--interface spectral` with `--encoder PATH`. Export bundles include the
 frozen encoder. Recipe fields accept typed overrides such as
-`wm.horizon=12`, `agent.wm.critic_epochs=2` and `env.randomize_context=true`.
+`mbrl.horizon=12`, `agent.mbrl.critic_epochs=2` and `env.randomize_context=true`.
 
 See the [Apple M6 G1 measurements](benchmarks/steel-metal-g1.md) for the
 training times, initialization and per-checkpoint tracking results.
@@ -180,15 +181,7 @@ BANK=data/reference_arrays/<persist-id> pixi run -e isaaclab smoke-g1
 
 The smoke test runs one PPO iteration on that bank and writes a checkpoint
 under `outputs/smoke-g1`. It stops with a one-line message when `BANK` is not
-set. The first simulation launch may fetch Isaac Sim ground-plane assets and
-compile Warp kernels.
-
-**License.** Isaac Sim requires accepting the
-[NVIDIA Omniverse License Agreement](https://docs.omniverse.nvidia.com/platform/latest/common/NVIDIA_Omniverse_License_Agreement.html).
-The `smoke-g1`, `test-isaaclab`, `benchmark` and `tune` commands set
-`OMNI_KIT_ACCEPT_EULA=YES` for their simulator processes, so running them
-accepts it. Other commands that start Isaac Sim, such as motion conversion,
-ask in a terminal; set `OMNI_KIT_ACCEPT_EULA=YES` to run them unattended.
+set. The first simulation launch may compile Warp kernels.
 
 ## Check the machine
 

@@ -1,0 +1,27 @@
+# Supply env.data.reference_arrays_dir, env.data.persist_id and env.reset_risk_path.
+--task imitation-g1-v1
+--algo MBRL
+--headless
+--assert-kitless
+physics=newton_mjwarp
+--args-file packed.args
+--args-file model_based.args
+--args-file supermimic.args
+--args-file bones_5min_dr.args
+--args-file bones_fast.args
+--args-file bones_short220.args
+--args-file bones_cool265.args
+--args-file bones_finishb.args
+env.self_collision_enabled=true
+env.ccd_slots_per_world=8
+env.library_host_mapped=true
+env.library_env_window=64
+agent.mbrl.replay_host_mapped=true
+agent.mbrl.log_split_gradients=false
+agent.save_interval=1000000000000
+agent.logger.backend=
+--max-train-seconds 300
+agent.collector.total_frames=1000000000000
+agent.trainer.gpu_telemetry=true
+agent.mbrl.log_interval_iters=200
+agent.trainer.checkpoint_seconds=[60,120,180,240,300]

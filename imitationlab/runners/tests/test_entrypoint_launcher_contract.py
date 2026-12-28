@@ -216,11 +216,14 @@ def _isaaclab_torch_version() -> str:
     ],
 )
 def test_cu130_bridge_checks_the_locked_torch_version(relative: str) -> None:
-    """The Kit bridge rejects any other torch, so its pin must follow pixi.toml."""
+    """The Kit bridge must admit pixi.toml's locked torch while rejecting Kit's 2.11."""
     expected = _isaaclab_torch_version()
-    pinned = set(
-        re.findall(r'!= "(\d+\.\d+\.\d+)"', (REPO_ROOT / relative).read_text())
+    match = re.search(
+        r"_SUPPORTED_CU130_TORCH_VERSIONS\s*=\s*\(([^)]+)\)",
+        (REPO_ROOT / relative).read_text(),
     )
-    assert pinned == {expected}, (
-        f"{relative} checks {pinned}, pixi.toml locks {expected}"
+    assert match is not None, f"{relative} missing _SUPPORTED_CU130_TORCH_VERSIONS"
+    pinned = set(re.findall(r'"(\d+\.\d+\.\d+)"', match.group(1)))
+    assert expected in pinned and "2.11.0" not in pinned, (
+        f"{relative} allows {pinned}, pixi.toml locks {expected}"
     )
