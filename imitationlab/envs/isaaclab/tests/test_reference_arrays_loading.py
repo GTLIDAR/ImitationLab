@@ -12,7 +12,7 @@ from imitationlab.data_tools.reference_arrays.build import build_reference_array
 from imitationlab.envs.isaaclab.envs.reference_arrays import (
     ReferenceArrayStore,
 )
-from imitationlab.envs.isaaclab.tasks.manager_based.imitation.motion_data import (
+from imitationlab.envs.isaaclab.tasks.locomotion.mdp.commands.motion_data import (
     MotionDataCfg,
 )
 

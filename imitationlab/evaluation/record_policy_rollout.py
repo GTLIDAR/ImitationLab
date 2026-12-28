@@ -10,8 +10,7 @@ from pathlib import Path
 import random
 import sys
 
-from isaaclab.app import AppLauncher
-from imitationlab.runners.launch_compat import add_launcher_args
+from imitationlab.runners.launch_compat import add_launcher_args, launch_task
 
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -92,9 +91,6 @@ add_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
 
 sys.argv = [sys.argv[0]] + hydra_args
-
-app_launcher = AppLauncher(args_cli)
-simulation_app = app_launcher.app
 
 
 import gymnasium as gym
@@ -579,6 +575,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         video_folder = video_capture.directory
         print(f"[INFO] Recording rollout video to: {video_folder}")
 
+    simulation_context.enter_context(launch_task(env_cfg, args_cli))
     raw_env = gym.make(args_cli.task, cfg=env_cfg)
     if isinstance(raw_env.unwrapped, DirectMARLEnv):
         raise NotImplementedError("DirectMARLEnv is not supported.")
@@ -762,7 +759,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
 
 if __name__ == "__main__":
-    try:
+    from contextlib import ExitStack
+
+    with ExitStack() as simulation_context:
         main()
-    finally:
-        simulation_app.close()

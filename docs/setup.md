@@ -7,7 +7,7 @@ environment.
 
 Run all commands from the repository root. Pixi installs ImitationLab in
 editable mode. The simulation environment includes [Isaac Lab 3.1.0](provenance.md),
-Isaac Sim 6.3, Newton 1.9, MuJoCo Warp 4.1 and Warp 1.20.1. The
+standalone Newton 1.10.0.dev0, MuJoCo Warp 4.1 and Warp 1.20.1. The
 `imitationlab` command provides the data, pretrain, train, evaluate, and
 export workflows.
 
@@ -181,15 +181,7 @@ BANK=data/reference_arrays/<persist-id> pixi run -e isaaclab smoke-g1
 
 The smoke test runs one PPO iteration on that bank and writes a checkpoint
 under `outputs/smoke-g1`. It stops with a one-line message when `BANK` is not
-set. The first simulation launch may fetch Isaac Sim ground-plane assets and
-compile Warp kernels.
-
-**License.** Isaac Sim requires accepting the
-[NVIDIA Omniverse License Agreement](https://docs.omniverse.nvidia.com/platform/latest/common/NVIDIA_Omniverse_License_Agreement.html).
-The `smoke-g1`, `test-isaaclab`, `benchmark` and `tune` commands set
-`OMNI_KIT_ACCEPT_EULA=YES` for their simulator processes, so running them
-accepts it. Other commands that start Isaac Sim, such as motion conversion,
-ask in a terminal; set `OMNI_KIT_ACCEPT_EULA=YES` to run them unattended.
+set. The first simulation launch may compile Warp kernels.
 
 ## Check the machine
 

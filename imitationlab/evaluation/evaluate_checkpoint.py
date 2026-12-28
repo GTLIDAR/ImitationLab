@@ -15,17 +15,6 @@ import random
 import sys
 from typing import Any
 
-from imitationlab.runners.runtime_bootstrap import (
-    assert_kit_not_loaded,
-    config_contains_type_name,
-    install_kit_import_guard,
-)
-
-# A non-rendering Newton evaluation needs the same import boundary as training.
-# AppLauncher always starts Kit, even when physics=newton_mjwarp was requested.
-strict_kitless = "--assert-kitless" in sys.argv
-if strict_kitless:
-    install_kit_import_guard()
 from imitationlab.evaluation.reset_logs import ResetLogRecorder
 from imitationlab.runners.registry import DEFAULT_TASK
 from imitationlab.evaluation.video_capture import (
@@ -37,7 +26,7 @@ from imitationlab.evaluation.video_capture import (
 from imitationlab.runners.launch_compat import (
     add_launcher_args,
     hydra_task_config,
-    run_then_close,
+    launch_task,
 )
 from imitationlab.evaluation.validation.backend_determinism import (
     RANDOMIZATION_PROFILES,
@@ -433,13 +422,6 @@ add_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
 
 sys.argv = [sys.argv[0]] + hydra_args
-simulation_context = contextlib.ExitStack()
-simulation_app = None
-if not strict_kitless:
-    from isaaclab.app import AppLauncher
-
-    simulation_app = AppLauncher(args_cli).app
-
 import gymnasium as gym
 import imitationlab.envs.isaaclab.tasks  # noqa: F401
 import isaaclab_tasks  # noqa: F401
@@ -531,8 +513,8 @@ def _optional_flat_tensor(
 def _reject_unsupported_options() -> None:
     """Refuse the options that ``imitation-g1-v1`` has no surface for.
 
-    The env has one explicit command and no per-term termination config, so the
-    command-publication tools and the fall-height edit would change nothing.
+    The registered task publishes its own command and tests tracking error.
+    It has no planner input or separate fall-height term.
     """
     requested = {
         "--low-level-command-mode": args_cli.low_level_command_mode != "native",
@@ -1551,18 +1533,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             ),
         )
     video_dir: Path | None = video_capture.directory if video_capture else None
-    if strict_kitless:
-        from isaaclab.app import launch_simulation
-        from imitationlab.runners.launch_compat import needs_kit
-
-        if needs_kit(env_cfg, args_cli) or not config_contains_type_name(
-            env_cfg, "NewtonCfg"
-        ):
-            raise RuntimeError(
-                "--assert-kitless requires Newton with no Kit renderer or visualizer."
-            )
-        assert_kit_not_loaded()
-        simulation_context.enter_context(launch_simulation(env_cfg, args_cli))
+    simulation_context.enter_context(launch_task(env_cfg, args_cli))
     raw_env = gym.make(args_cli.task, cfg=env_cfg)
     if isinstance(raw_env.unwrapped, DirectMARLEnv):
         raise NotImplementedError(
@@ -2382,16 +2353,5 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
 
 if __name__ == "__main__":
-    # Kit's close() terminates the process itself with exit code 0, so a crashed
-    # evaluation leaves with 1 before it; otherwise it was indistinguishable from
-    # one that passed, including to eval_checkpoint_tree.py and any gate that
-    # shells out and checks $?.
-    def close_simulation():
-        simulation_context.close()
-        if simulation_app is not None:
-            simulation_app.close()
-        if strict_kitless:
-            assert_kit_not_loaded()
-            print("[INFO] Strict kit-less invariant held through evaluation shutdown.")
-
-    run_then_close(main, close_simulation)
+    with contextlib.ExitStack() as simulation_context:
+        main()

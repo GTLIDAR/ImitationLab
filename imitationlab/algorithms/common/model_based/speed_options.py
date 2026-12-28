@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import copy
+import gc
 import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -82,10 +83,17 @@ def elementwise_3x3_products() -> None:
     bmm.elementwise_3x3 = True  # type: ignore[attr-defined]
     decomposition.decompositions[torch.ops.aten.bmm.default] = bmm
     decomposition.fast_random_decomps.cache_clear()
+    # The autotuner's cache key is computed both by the driver and
+    # by spawned Inductor workers. They must use the same namespace.
+    # A child training process may already have inherited the suffix.
+    import os
+
     tag = torch.compiler.config.cache_key_tag
-    torch.compiler.config.cache_key_tag = (
-        f"{tag}:imitationlab:elementwise_3x3" if tag else "imitationlab:elementwise_3x3"
-    )
+    suffix = "imitationlab:elementwise_3x3"
+    if tag != suffix and not tag.endswith(":" + suffix):
+        tag = f"{tag}:{suffix}" if tag else suffix
+    torch.compiler.config.cache_key_tag = tag
+    os.environ["TORCH_COMPILE_CACHE_KEY_TAG"] = tag
 
 
 def combo_kernels() -> None:
@@ -258,13 +266,25 @@ class GraphedUpdate:
         return {key: value.clone() for key, value in self.out.items()}
 
     def _capture(self) -> None:
+        # Run cyclic GC before capture and pause it during capture so an older
+        # CUDAGraph object finalized mid-capture cannot call reset() on the active stream.
+        gc.collect()
         torch.cuda.synchronize()
         torch.cuda.empty_cache()  # the eager phase's cached blocks back, before the graph takes its pool
         start = time.monotonic()
         graph = torch.cuda.CUDAGraph()
-        # thread_local: an unrelated thread's CUDA call (a checkpoint writer, a library) does not void the capture.
-        with torch.cuda.graph(graph, pool=self.pool, capture_error_mode="thread_local"):
-            self.out = self.fn()
+        was_gc = gc.isenabled()
+        if was_gc:
+            gc.disable()
+        try:
+            # thread_local: an unrelated thread's CUDA call (a checkpoint writer, a library) does not void the capture.
+            with torch.cuda.graph(
+                graph, pool=self.pool, capture_error_mode="thread_local"
+            ):
+                self.out = self.fn()
+        finally:
+            if was_gc:
+                gc.enable()
         torch.cuda.synchronize()
         self.graph = graph
         self.captures += 1

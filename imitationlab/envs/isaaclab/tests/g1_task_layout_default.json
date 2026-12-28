@@ -8,6 +8,7 @@
     "anchor_body": "pelvis",
     "env_cfg_class": "ImitationG1EnvCfg",
     "events": [
+      "history",
       "reference"
     ],
     "groups": {
@@ -55,7 +56,14 @@
       ]
     },
     "rewards": [
-      "replica"
+      "action_rate",
+      "body_ang_vel",
+      "body_lin_vel",
+      "body_ori",
+      "body_pos",
+      "joint_limit",
+      "root_ori",
+      "root_pos"
     ],
     "selection": {
       "full_trajectory": false,
@@ -86,6 +94,7 @@
     "anchor_body": "pelvis",
     "env_cfg_class": "ImitationG1EnvCfg",
     "events": [
+      "history",
       "reference"
     ],
     "groups": {
@@ -133,7 +142,14 @@
       ]
     },
     "rewards": [
-      "replica"
+      "action_rate",
+      "body_ang_vel",
+      "body_lin_vel",
+      "body_ori",
+      "body_pos",
+      "joint_limit",
+      "root_ori",
+      "root_pos"
     ],
     "selection": {
       "full_trajectory": false,

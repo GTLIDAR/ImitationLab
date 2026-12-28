@@ -21,7 +21,6 @@ import importlib
 import json
 import os
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -30,7 +29,6 @@ pytest.importorskip("isaaclab_experimental.mdp2")
 import gymnasium as gym  # noqa: E402
 
 import imitationlab.envs.isaaclab.tasks  # noqa: E402,F401  (registers the gym tasks)
-from imitationlab.envs.isaaclab.tasks.mdp2.g1 import G1TrackingEnv  # noqa: E402
 
 DEFAULT_LAYOUT_PATH = Path(__file__).with_name("g1_task_layout_default.json")
 
@@ -48,24 +46,14 @@ def _load_env_cfg(fields: dict, monkeypatch: pytest.MonkeyPatch):
     entry = gym.spec(TASK).kwargs["env_cfg_entry_point"]
     module_name, class_name = entry.split(":")
     cls = getattr(importlib.import_module(module_name), class_name)
-    monkeypatch.setattr(cls, "_bind_skill_encoder", lambda self: None)
+    monkeypatch.setattr(cls, "_bind_skill_encoder", lambda self: 256)
     cfg = cls(**fields)
     cfg.resolve()
     return cfg
 
 
-def _task(cfg):
-    """The MDP2 task of a resolved config. Building it needs no simulator."""
-    env = G1TrackingEnv.__new__(G1TrackingEnv)
-    env.cfg = cfg
-    # Only the command width depends on the encoder; 256 stands for any latent.
-    encoder = SimpleNamespace(command_dim=256)
-    env.g1_skill = encoder if cfg.skill_encoder_path else None
-    return env._g1_make_task()
-
-
 def _layout(cfg) -> dict:
-    task = _task(cfg)
+    task = cfg.task.to_task_cfg()
     return {
         "env_cfg_class": type(cfg).__name__,
         "actions": {
@@ -81,7 +69,7 @@ def _layout(cfg) -> dict:
         "selection": _selection_surface(cfg),
         "groups": {
             name: [
-                [term_name, list(observation.term.shape)[1]]
+                [term_name, observation.params.get("width", observation.term.shape[1])]
                 for term_name, observation in group.terms.items()
             ]
             for name, group in task.observations.items()
@@ -108,7 +96,7 @@ def _selection_surface(cfg) -> dict:
 
 
 def test_registered_task_layouts_match_default(monkeypatch) -> None:
-    assert [spec for spec in gym.registry if spec.startswith("imitation-")] == [TASK]
+    assert [spec for spec in gym.registry if spec.startswith("imitation-g1-")] == [TASK]
     current = {
         name: _layout(_load_env_cfg(fields, monkeypatch))
         for name, fields in VARIANTS.items()

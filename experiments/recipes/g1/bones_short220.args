@@ -1,0 +1,10 @@
+# Apply after bones_fast.args. Episode timeouts are for data collection only.
+env.episode_length_s=3.0
+env.reset_fail_at_bin_exit=true
+agent.mbrl.short_horizon_iters=2400
+agent.mbrl.lr_cosine_start_iter=2400
+agent.mbrl.lr_cosine_iters=4080
+agent.mbrl.actor_lr=0.0005
+agent.mbrl.actor_lr_mult=4.8
+agent.mbrl.dynamics_lr=0.001
+agent.mbrl.critic_lr=0.000865

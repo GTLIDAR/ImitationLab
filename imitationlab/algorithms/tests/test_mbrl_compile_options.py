@@ -95,7 +95,9 @@ def process_state(agent: Any) -> dict[str, Any]:
     return {
         "patched": getattr(table_entry(), "elementwise_3x3", False),
         "combo": torch._inductor.config.combo_kernels,
-        "compiled_reward": agent.task.mdp._compiled_measured_reward is not None,
+        "compiled_critic": hasattr(
+            getattr(agent, "_compiled_critic_obs", None), "_torchdynamo_orig_callable"
+        ),
     }
 
 
@@ -106,6 +108,7 @@ def check_agent_applies() -> dict[str, Any]:
     )
     built = process_state(agent)
     agent.ensure_replay()
+    agent._critic_obs_fn()
     return {
         "built": built,
         "collecting": process_state(agent),
@@ -228,7 +231,7 @@ def check_compile_eager(no_sync: str) -> dict[str, Any]:
         device=DEVICE, num_envs=64, **{**ALL_ON, "no_sync": no_sync == "no_sync"}
     )
     agent.ensure_replay()
-    t, mdp = agent.task, agent.task.mdp
+    t = agent.task
     obs, _ = agent._isaac.reset()
     stats: dict[str, list] = defaultdict(list)
     for _ in range(50):
@@ -239,24 +242,25 @@ def check_compile_eager(no_sync: str) -> dict[str, Any]:
     win = rp.window(tau, env, 2)
     state, action, ctx = win["state"][:, 0], win["action"][:, 0], win["context"][:, 0]
     rank, frame = win["rank"][:, 0], win["frame"][:, 0]
-    body = mdp.body_states(state)
 
-    def measured() -> Tensor:
-        with torch.no_grad():  # as ``_collect_step`` runs the env
-            return mdp.reward(state, action, action, rank, frame, body_state=body)[0]
+    def features():
+        rows = t.read_obs(obs["state"])
+        proprio = obs["state"]["proprio_history"].reshape(
+            agent._num_envs, t.history, -1
+        )
+        return proprio, rows["state"], rows["rank"], rows["frame"]
 
     for _ in range(2):
         obs = loop(agent, obs, stats)
-        measured()
     with torch.compiler.set_stance("fail_on_recompile"):
         for _ in range(2):
             obs = loop(agent, obs, stats)
-        reward = measured()
     with torch.no_grad():
+        inputs = features()
         return {
             "limit": torch._dynamo.config.recompile_limit,
-            "reward_error": relative(
-                reward, mdp._reward(state, action, action, rank, frame, body, None)[0]
+            "collection_error": relative(
+                agent._collect_feat_fn()(*inputs), t.policy_obs_from_parts(*inputs)
             ),
             "critic_error": relative(
                 agent._critic_obs_fn()(state, ctx, rank, frame),
@@ -321,8 +325,8 @@ def test_the_patch_applies_once_and_keeps_a_tag() -> None:
 
 def test_the_first_collection_applies_the_process_options() -> None:
     assert run("agent_applies") == {
-        "built": {"patched": False, "combo": False, "compiled_reward": False},
-        "collecting": {"patched": True, "combo": True, "compiled_reward": True},
+        "built": {"patched": False, "combo": False, "compiled_critic": False},
+        "collecting": {"patched": True, "combo": True, "compiled_critic": True},
         "limit": 64,
     }
 
@@ -336,7 +340,7 @@ def test_an_evaluator_scores_an_arm_after_its_env_compiled() -> None:
     assert got["scoring"] == {
         "patched": False,
         "combo": False,
-        "compiled_reward": False,
+        "compiled_critic": False,
     }
     assert "before the first compile" in got["refused"]
 
@@ -361,7 +365,7 @@ def test_compile_eager_sites_hold_their_shapes_and_values(path: str) -> None:
     got = run("compile_eager", path)
     assert got["limit"] == 64
     assert got["finite"]
-    for site in ("reward_error", "critic_error", "input_error", "increment_error"):
+    for site in ("collection_error", "critic_error", "input_error", "increment_error"):
         assert got[site] < 1e-3, (site, got)
 
 

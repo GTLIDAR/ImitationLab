@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-from imitationlab.envs.isaaclab.contracts.g1_reset_sampling import G1ResetSampler
+from imitationlab.envs.isaaclab.motion.adaptive import AdaptiveResetSampler
 from imitationlab.envs.isaaclab.task_model.g1_math import (
     CONTROL_DT,
     G1MDP,
@@ -55,7 +55,7 @@ class SteelG1Env:
         self.g1_action_scale = self.physics.action_scale
         self.g1_mdp = G1MDP(library, self.g1_default_q)
         self.limits = soft_joint_limits(self.device)
-        self.g1_reset_sampler = G1ResetSampler(
+        self.g1_reset_sampler = AdaptiveResetSampler(
             library.length,
             num_envs=num_envs,
             discount=discount,

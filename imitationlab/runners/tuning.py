@@ -434,7 +434,6 @@ def _run(
         env = dict(
             os.environ,
             TERM=os.environ.get("TERM", "xterm"),
-            OMNI_KIT_ACCEPT_EULA="YES",
             PYTHONUNBUFFERED="1",
         )
         env["IMITATIONLAB_CALIBRATION"] = json.dumps(

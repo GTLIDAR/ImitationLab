@@ -46,6 +46,8 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
+from imitationlab._host_mapped import HostMappedTensor
+
 
 class SequenceReplay:
     """Time-major ring of simulator rows, shape ``(capacity, num_envs, ...)``.
@@ -66,7 +68,10 @@ class SequenceReplay:
         device: torch.device,
         *,
         terminal_states: bool = False,
+        host_mapped: bool = False,
     ) -> None:
+        if host_mapped and torch.device(device).type != "cuda":
+            raise ValueError("host_mapped replay requires a CUDA device.")
         self.num_envs = int(num_envs)
         self.capacity = int(capacity)
         self.device = device
@@ -74,14 +79,25 @@ class SequenceReplay:
         T, N = self.capacity, self.num_envs
         self.state = torch.zeros(T, N, state_dim, **f)
         self.action = torch.zeros(T, N, action_dim, **f)
-        self.prev_action = torch.zeros(T, N, action_dim, **f)
-        self.context = torch.zeros(T, N, context_dim, **f)
+        # policy_action is the collecting actor's output before exploration noise.
+        if host_mapped and T * N * (2 * action_dim + context_dim):
+            # Own the registration for the lifetime of the ring and its captured
+            # reads. Split flat storage so each field stays contiguous.
+            a, c = T * N * action_dim, T * N * context_dim
+            host = torch.zeros(2 * a + c, device="cpu", dtype=self.state.dtype)
+            self._host_mapping = HostMappedTensor(host, self.state.device)
+            prev, policy, context = self._host_mapping.device_view.split((a, a, c))
+            self.prev_action = prev.view(T, N, action_dim)
+            self.policy_action = policy.view(T, N, action_dim)
+            self.context = context.view(T, N, context_dim)
+        else:
+            self.prev_action = torch.zeros(T, N, action_dim, **f)
+            self.context = torch.zeros(T, N, context_dim, **f)
+            self.policy_action = torch.zeros(T, N, action_dim, **f)
         self.rank = torch.zeros(T, N, dtype=torch.long, **f)
         self.frame = torch.zeros(T, N, dtype=torch.long, **f)
         self.episode_step = torch.full((T, N), -10, dtype=torch.long, **f)
         self.push = torch.zeros(T, N, dtype=torch.bool, **f)
-        # The collecting actor's deterministic output (action minus its noise).
-        self.policy_action = torch.zeros(T, N, action_dim, **f)
         # Outcome of the transition out of each row (set after the env step).
         self.env_reward = torch.zeros(T, N, **f)
         self.terminated = torch.zeros(T, N, dtype=torch.bool, **f)

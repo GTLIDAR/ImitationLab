@@ -81,10 +81,6 @@ def _terminal_observations(final, done, group):
 
 def main() -> int:
     command = list(sys.argv)
-    if "--assert-kitless" in sys.argv:
-        from imitationlab.runners.runtime_bootstrap import install_kit_import_guard
-
-        install_kit_import_guard()
     from isaaclab_tasks.utils import setup_preset_cli
 
     args, hydra_args = setup_preset_cli(build_parser(), sys.argv[1:])
@@ -96,23 +92,19 @@ def main() -> int:
     import imitationlab.envs.isaaclab.tasks  # noqa: F401
     import isaaclab_tasks  # noqa: F401
     import torch
-    from isaaclab.app import launch_simulation
+    from imitationlab.runners.launch_compat import launch_task
     from isaaclab_tasks.utils import resolve_task_config
-    from imitationlab.runners.launch_compat import needs_kit
 
     env_cfg, agent_cfg = resolve_task_config(args.task, "mbrl_cfg_entry_point")
     env_cfg.scene.num_envs = args.num_envs
     env_cfg.seed = args.seed
     env_cfg.compute_final_obs = True
-    kit = needs_kit(env_cfg, args)  # resolves the physics preset before launching
-    if args.assert_kitless and kit:
-        raise RuntimeError("Selected config requires Kit; pass physics=newton_mjwarp.")
-    with launch_simulation(env_cfg, args):
+    with launch_task(env_cfg, args):
         from imitationlab.algorithms.common.model_based.replay import SequenceReplay
         from imitationlab.algorithms.common.model_based.task import load_task
 
         gym_env = gym.make(args.task, cfg=env_cfg)
-        env = gym_env.unwrapped
+        env = gym_env.unwrapped.imitation_interface
         torch.manual_seed(args.seed)
         kwargs = dict(agent_cfg.mbrl.task_kwargs)
         if args.skill_encoder:

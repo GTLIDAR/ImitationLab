@@ -16,7 +16,6 @@ import yaml
 from imitationlab.runners.args_file import expand_args_files
 from imitationlab.runners.runtime_bootstrap import (
     assert_kit_not_loaded,
-    config_contains_type_name,
     install_kit_import_guard,
 )
 
@@ -772,12 +771,12 @@ import imitationlab.envs.isaaclab.tasks  # noqa: F401
 import isaaclab_tasks  # noqa: F401
 import torch
 from isaaclab.utils.io import dump_yaml
-from imitationlab.envs.isaaclab.tasks.mdp2.g1.macro_sampler import (
+from imitationlab.envs.isaaclab.tasks.locomotion.mdp.commands.macro_sampler import (
     StandaloneG1MacroSampler,
     supports_standalone_sampling,
 )
 from imitationlab.runners.launch_compat import hydra_task_config
-from imitationlab.runners.launch_compat import needs_kit as config_needs_kit
+from imitationlab.runners.launch_compat import assert_standalone
 from imitationlab.encoders.diffsr.pretrain import (
     HighLevelSkillDiffSRConfig,
     HighLevelSkillDiffSRTrainer,
@@ -1193,12 +1192,8 @@ def _run_training(env_cfg: Any) -> None:
 
 @hydra_task_config(args_cli.task, None)
 def main(env_cfg: Any, _agent_cfg: object) -> None:
-    needs_kit = config_needs_kit(env_cfg, args_cli)
     if args_cli.assert_kitless:
-        if needs_kit or not config_contains_type_name(env_cfg, "NewtonCfg"):
-            raise RuntimeError(
-                "--assert-kitless requires a resolved NewtonCfg with no Kit cameras or Kit visualizer."
-            )
+        assert_standalone(env_cfg)
         assert_kit_not_loaded()
         print("[INFO] Strict kit-less Newton pretraining runtime validated.")
     _require_standalone_sampling(env_cfg)

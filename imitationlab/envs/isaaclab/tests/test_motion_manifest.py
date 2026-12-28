@@ -1,37 +1,16 @@
 from __future__ import annotations
 
-import importlib.util
 import json
-import os
 from pathlib import Path
 
 import pytest
 
-# Load by file path (motion_manifest is stdlib-only by design) so this test
-# runs in any environment without registering Isaac Lab tasks.
-_MODULE_PATH = (
-    Path(__file__).parent.parent
-    / "tasks"
-    / "manager_based"
-    / "imitation"
-    / "motion_manifest.py"
-)
-_MODULE_SPEC = importlib.util.spec_from_file_location("motion_manifest", _MODULE_PATH)
-assert _MODULE_SPEC is not None and _MODULE_SPEC.loader is not None
-_MODULE = importlib.util.module_from_spec(_MODULE_SPEC)
-_MODULE_SPEC.loader.exec_module(_MODULE)
+from imitationlab.envs.isaaclab import motion_manifest
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
-# Manifests written by the data tools, checked when present. The repository
-# distributes no motion data, so these are skipped on a fresh checkout; set
-# IMITATIONLAB_TEST_MANIFEST to check one stored elsewhere.
 REAL_MANIFESTS = (
+    REPO_ROOT / "data" / "unitree" / "manifests" / "g1_unitree_dance102_manifest.json",
     REPO_ROOT / "data" / "lafan1" / "manifests" / "g1_lafan1_manifest.json",
-    *(
-        (Path(os.environ["IMITATIONLAB_TEST_MANIFEST"]).expanduser(),)
-        if os.environ.get("IMITATIONLAB_TEST_MANIFEST")
-        else ()
-    ),
 )
 
 # Keys the read path may emit per normalized entry: the required loader keys
@@ -46,55 +25,17 @@ ALLOWED_ENTRY_KEYS = {
 }
 
 
-def _legacy_manifest(root: Path) -> Path:
-    """Write a manifest in the layout of the earlier converter, without family or role."""
-    manifest_path = root / "manifests" / "g1_legacy_manifest.json"
-    manifest_path.parent.mkdir(parents=True)
-    payload = {
-        "dataset_name": "lafan1",
-        "dataset": {
-            "trajectories": {
-                "lafan1_csv": [
-                    {
-                        "name": "dance",
-                        "path": "../npz/g1/dance.npz",
-                        "input_fps": 50.0,
-                        "frame_range": [1, 1457],
-                    },
-                    {"name": "walk", "path": "../npz/g1/walk.npz", "input_fps": 50},
-                ]
-            }
-        },
-        "metadata": {
-            "npz_dir": "../npz/g1",
-            "num_motions": 2,
-            "input_fps": 60.0,
-            "output_fps": 50.0,
-            "paths_are_relative_to_manifest": True,
-        },
-    }
-    manifest_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    return manifest_path
-
-
-def test_legacy_manifest_read_path_structural_invariants(tmp_path: Path) -> None:
-    _check_read_path_structural_invariants(_legacy_manifest(tmp_path))
-
-
 @pytest.mark.parametrize(
     "manifest_path", REAL_MANIFESTS, ids=[path.stem for path in REAL_MANIFESTS]
 )
 def test_real_manifest_read_path_structural_invariants(manifest_path: Path) -> None:
     if not manifest_path.is_file():
         pytest.skip(f"manifest not present: {manifest_path}")
-    _check_read_path_structural_invariants(manifest_path)
 
-
-def _check_read_path_structural_invariants(manifest_path: Path) -> None:
     raw = json.loads(manifest_path.read_text(encoding="utf-8"))
     raw_entries = raw["dataset"]["trajectories"]["lafan1_csv"]
 
-    resolved_path, entries = _MODULE.load_clip_manifest(manifest_path)
+    resolved_path, entries = motion_manifest.load_clip_manifest(manifest_path)
 
     assert resolved_path == manifest_path.resolve()
     assert len(entries) == len(raw_entries)
@@ -113,10 +54,10 @@ def _check_read_path_structural_invariants(manifest_path: Path) -> None:
             assert entry["frame_range"] == raw_entry["frame_range"]
 
     # read_manifest accepts legacy blobs without family/role.
-    payload = _MODULE.read_manifest(manifest_path)
+    payload = motion_manifest.read_manifest(manifest_path)
     assert payload["dataset"]["trajectories"]["lafan1_csv"] == raw_entries
-    assert _MODULE.manifest_family(payload) is None or isinstance(
-        _MODULE.manifest_family(payload), str
+    assert motion_manifest.manifest_family(payload) is None or isinstance(
+        motion_manifest.manifest_family(payload), str
     )
 
 
@@ -133,7 +74,7 @@ def test_write_manifest_read_manifest_round_trip(tmp_path: Path) -> None:
     ]
     metadata = {"num_motions": 2, "custom_extra": {"nested": True}}
 
-    payload = _MODULE.write_manifest(
+    payload = motion_manifest.write_manifest(
         manifest_path,
         dataset_name="bones_seed",
         entries=entries,
@@ -146,14 +87,14 @@ def test_write_manifest_read_manifest_round_trip(tmp_path: Path) -> None:
     assert text.endswith("\n")
     assert json.dumps(json.loads(text), indent=2, sort_keys=True) + "\n" == text
 
-    read_back = _MODULE.read_manifest(manifest_path)
+    read_back = motion_manifest.read_manifest(manifest_path)
     assert read_back == payload
     assert read_back["dataset_name"] == "bones_seed"
     assert read_back["dataset"]["trajectories"]["lafan1_csv"] == entries
     assert read_back["metadata"]["num_motions"] == 2
     assert read_back["metadata"]["custom_extra"] == {"nested": True}
-    assert _MODULE.manifest_family(read_back) == "bones_seed"
-    assert _MODULE.manifest_role(read_back) == "headline"
+    assert motion_manifest.manifest_family(read_back) == "bones_seed"
+    assert motion_manifest.manifest_role(read_back) == "headline"
     # The caller's metadata dict is not mutated by the family/role merge.
     assert "family" not in metadata and "role" not in metadata
 
@@ -167,7 +108,7 @@ def test_manifest_family_and_role_are_free_form_labels(tmp_path: Path) -> None:
     have to be added to first.
     """
     entries = [{"name": "m", "path": "m.npz", "input_fps": 50.0}]
-    payload = _MODULE.write_manifest(
+    payload = motion_manifest.write_manifest(
         tmp_path / "novel.json",
         dataset_name="novel_capture",
         entries=entries,
@@ -175,22 +116,22 @@ def test_manifest_family_and_role_are_free_form_labels(tmp_path: Path) -> None:
         family="novel_capture",
         role="pilot",
     )
-    assert _MODULE.manifest_family(payload) == "novel_capture"
-    assert _MODULE.manifest_role(payload) == "pilot"
-    assert _MODULE.read_manifest(tmp_path / "novel.json") == payload
+    assert motion_manifest.manifest_family(payload) == "novel_capture"
+    assert motion_manifest.manifest_role(payload) == "pilot"
+    assert motion_manifest.read_manifest(tmp_path / "novel.json") == payload
 
     # Role is optional; omitting it records no role rather than inventing one.
-    payload = _MODULE.write_manifest(
+    payload = motion_manifest.write_manifest(
         tmp_path / "no_role.json",
         dataset_name="novel_capture",
         entries=entries,
         metadata={},
         family="novel_capture",
     )
-    assert _MODULE.manifest_role(payload) is None
+    assert motion_manifest.manifest_role(payload) is None
 
     with pytest.raises(ValueError, match="family"):
-        _MODULE.write_manifest(
+        motion_manifest.write_manifest(
             tmp_path / "blank.json",
             dataset_name="x",
             entries=entries,
@@ -200,7 +141,7 @@ def test_manifest_family_and_role_are_free_form_labels(tmp_path: Path) -> None:
 
 
 def test_normalize_preserves_provenance_keys_and_drops_other_extras() -> None:
-    entries = _MODULE.normalize_clip_entries(
+    entries = motion_manifest.normalize_clip_entries(
         [
             {
                 "name": "walk1",
@@ -222,7 +163,7 @@ def test_normalize_preserves_provenance_keys_and_drops_other_extras() -> None:
 
 
 def test_provenance_keys_survive_loader_kwargs_build() -> None:
-    loader_kwargs = _MODULE.build_clip_loader_kwargs(
+    loader_kwargs = motion_manifest.build_clip_loader_kwargs(
         entries=[
             {
                 "name": "walk1",
@@ -245,21 +186,21 @@ def test_provenance_keys_survive_loader_kwargs_build() -> None:
 def test_cache_dir_from_entries_family_prefix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("IMITATIONLAB_MOTION_CACHE_ROOT", str(tmp_path))
+    monkeypatch.setenv("ISAACLAB_IMITATION_MOTION_CACHE_ROOT", str(tmp_path))
     entries = [{"name": "m", "path": "/tmp/x/m.npz", "input_fps": 50.0}]
     manifest_path = tmp_path / "g1_bones_manifest.json"
 
     default_path = Path(
-        _MODULE.cache_dir_from_entries(entries, manifest_path=manifest_path)
+        motion_manifest.cache_dir_from_entries(entries, manifest_path=manifest_path)
     )
     bones_path = Path(
-        _MODULE.cache_dir_from_entries(
+        motion_manifest.cache_dir_from_entries(
             entries, manifest_path=manifest_path, family="bones_seed"
         )
     )
 
-    assert default_path.name.startswith("imitationlab_g1_lafan1_tracking_")
-    assert bones_path.name.startswith("imitationlab_g1_bones_seed_tracking_")
+    assert default_path.name.startswith("iltools_g1_lafan1_tracking_")
+    assert bones_path.name.startswith("iltools_g1_bones_seed_tracking_")
     # The content digest is unchanged by the family prefix.
     assert default_path.name.split("_")[-1] == bones_path.name.split("_")[-1]
     assert default_path.parent == bones_path.parent == tmp_path
@@ -267,7 +208,7 @@ def test_cache_dir_from_entries_family_prefix(
 
 def test_load_manifest_family_reads_written_family(tmp_path: Path) -> None:
     manifest_path = tmp_path / "fam.json"
-    _MODULE.write_manifest(
+    motion_manifest.write_manifest(
         manifest_path,
         dataset_name="unified",
         entries=[{"name": "m", "path": "m.npz", "input_fps": 50.0}],
@@ -275,5 +216,5 @@ def test_load_manifest_family_reads_written_family(tmp_path: Path) -> None:
         family="unified",
         role="testing",
     )
-    assert _MODULE.load_manifest_family(manifest_path) == "unified"
-    assert _MODULE.load_manifest_family(tmp_path / "missing.json") is None
+    assert motion_manifest.load_manifest_family(manifest_path) == "unified"
+    assert motion_manifest.load_manifest_family(tmp_path / "missing.json") is None

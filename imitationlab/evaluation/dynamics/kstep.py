@@ -66,13 +66,13 @@ def main() -> int:
     import imitationlab.envs.isaaclab.tasks  # noqa: F401
     import isaaclab_tasks  # noqa: F401
     import torch
-    from isaaclab.app import launch_simulation
+    from imitationlab.runners.launch_compat import launch_task
     from isaaclab_tasks.utils import resolve_task_config
 
     env_cfg, _ = resolve_task_config(args.task, "mbrl_cfg_entry_point")
     env_cfg.scene.num_envs = args.num_envs
     env_cfg.seed = args.seed
-    with launch_simulation(env_cfg, args):
+    with launch_task(env_cfg, args):
         from imitationlab.envs.isaaclab.task_model.g1_kinematics import (
             G1_TRACKED_BODY_NAMES,
             quat_wxyz_to_matrix,
@@ -87,7 +87,7 @@ def main() -> int:
         from imitationlab.algorithms.common.model_based.replay import SequenceReplay
         from imitationlab.algorithms.common.model_based.task import load_task
 
-        env = gym.make(args.task, cfg=env_cfg).unwrapped
+        env = gym.make(args.task, cfg=env_cfg).unwrapped.imitation_interface
         dev = env.device
         torch.manual_seed(args.seed)
         ck = torch.load(args.checkpoint, map_location=dev, weights_only=False)
@@ -110,6 +110,10 @@ def main() -> int:
             **task_kwargs,
         )
         structured = bool(cfg.get("dynamics_structured", False))
+        task.bind_drive_error(
+            cfg.get("dynamics_drive_error", False),
+            foot_support=cfg.get("dynamics_foot_support", False),
+        )
         dyn = DynamicsModel(
             task.dynamics_input_dim,
             task.increment_dim,
@@ -144,7 +148,13 @@ def main() -> int:
         residual = bool(meta.get("actor_residual", False))
         if residual:
             task.bind_reference_setpoint()
-        policy = ModelBasedPolicy(task, actor, bool(cfg.get("bf16", True)), residual)
+        policy = ModelBasedPolicy(
+            task,
+            actor,
+            bool(cfg.get("bf16", True)),
+            residual,
+            lead_s=float(meta.get("actor_residual_lead_s", 0.0)),
+        )
         noise = (
             cfg["action_noise_std"]
             if args.action_noise_std is None

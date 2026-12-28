@@ -154,13 +154,8 @@ def test_a_body_table_needs_a_task_that_builds_it() -> None:
         validate_options(config(reference_body_table=True), TASK)
 
 
-def test_compile_eager_needs_a_task_that_reaches_the_collection_reward() -> None:
-    mbrl = {"compile": True, "compile_eager": True}
-    validate_options(
-        config(**mbrl), SimpleNamespace(compile_collection_reward=lambda: None)
-    )
-    with pytest.raises(ValueError, match="collection reward"):
-        validate_options(config(**mbrl), TASK)
+def test_compile_eager_only_requires_learner_features():
+    validate_options(config(compile=True, compile_eager=True), TASK)
 
 
 def test_a_return_trigger_needs_a_task_that_scales_the_return() -> None:
@@ -440,3 +435,45 @@ def test_the_per_step_option_paths_do_not_synchronize() -> None:
     finally:
         torch.cuda.set_sync_debug_mode("default")
     assert agent._return_sums.tolist()[1] == 1.0
+
+
+@pytest.mark.parametrize("actor_opt", ["adam", "muon"])
+def test_actor_cosine_floor_keeps_critic_and_model_schedule(actor_opt):
+    agent = harness.make_agent(
+        actor_lr=0.0009,
+        actor_lr_final_ratio=1 / 9,
+        actor_lr_mult=8 / 3,
+        actor_lr_decay_by=600,
+        actor_lr_decay_len=600,
+        lr_cosine_start_iter=2200,
+        lr_cosine_iters=3750,
+        lr_final_ratio=0.2,
+        actor_opt=actor_opt,
+    )
+    m = agent.config.mbrl
+    for i, a, shared in (
+        (0, 0.0024, 1),
+        (600, 0.0024, 1),
+        (900, 0.00165, 1),
+        (1200, 0.0009, 1),
+        (2200, 0.0009, 1),
+        (2975, 0.0005, 0.6),
+        (3750, 0.0001, 0.2),
+        (4054, 0.0001, 0.2),
+    ):
+        agent._iteration = i
+        agent._actor_lr.observe(i, None)
+        agent._set_lrs()
+        assert all(rate == pytest.approx(a) for rate in actor_lrs(agent))
+        assert agent.dynamics_optim.param_groups[0]["lr"] == pytest.approx(
+            m.dynamics_lr * shared
+        )
+        assert agent.critic_optim.param_groups[0]["lr"] == pytest.approx(
+            m.critic_lr * shared
+        )
+
+
+@pytest.mark.parametrize("floor", [-0.1, 1.1, float("nan")])
+def test_invalid_actor_cosine_floor(floor):
+    with pytest.raises(ValueError, match="actor_lr_final_ratio"):
+        harness.make_agent(actor_lr_final_ratio=floor)

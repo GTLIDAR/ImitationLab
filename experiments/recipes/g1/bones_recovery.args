@@ -1,0 +1,29 @@
+# Optional G1 SuperMimic recipe for the full official BONES bank.
+# Loaded after the normal explicit task and learner defaults.
+env.library_host_mapped=false
+env.library_env_window=0
+--num-envs 8192
+env.reset_uniform_bins=true
+env.reset_fail_share=0.15
+env.reset_discount=0.99
+env.reset_noise=true
+env.persist_reset_stats=true
+agent.mbrl.env_steps_per_iter=1.5
+agent.mbrl.dynamics_drive_error=true
+agent.mbrl.imagine_batch=4096
+agent.mbrl.dynamics_batch_size=4096
+agent.mbrl.dynamics_batches_per_iter=4
+agent.mbrl.horizon=32
+agent.mbrl.critic_epochs=2
+agent.mbrl.critic_minibatches=2
+agent.mbrl.critic_lr=0.0008
+agent.mbrl.actor_ema=0.985
+agent.mbrl.actor_lr_mult=6.0
+agent.mbrl.dynamics_lr=0.0006
+agent.mbrl.combo_kernels=true
+agent.mbrl.lr_cosine_start_iter=5000
+agent.mbrl.lr_final_ratio=0.10
+agent.mbrl.lr_cosine_iters=13800
+env.start_gap=0.01
+agent.mbrl.leg_clearance_weight=1.0
+agent.mbrl.leg_clearance_margin=0.05

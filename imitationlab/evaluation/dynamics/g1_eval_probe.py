@@ -42,7 +42,7 @@ the tile's end. The probes' first failures (termination, or a non-finite action)
 add to per-bin counts that decay by ``eprobe_decay`` per sweep. Each bin weighs
 its own count and the ``eprobe_win`` bins after it in its clip, which is the
 window before each failure. ``eprobe_share`` of the env's training resets follow
-these weights (``G1ResetSampler.set_focus``).
+these weights (``AdaptiveResetSampler.set_focus``).
 
 Isaac Lab holds one ``SimulationContext`` per process, so the sweep runs in a
 worker process on the same GPU, as in NDM Gym:
@@ -65,7 +65,7 @@ is dropped, as in NDM Gym.
 
 Index mapping. NDM Gym numbers frames over the concatenated clips and its 50-frame
 bins clip by clip; here a frame is (trajectory rank, local frame) and the bins are
-``G1ResetSampler``'s, ``bin_offsets[rank] + frame // 50``, the same partition in
+``AdaptiveResetSampler``'s, ``bin_offsets[rank] + frame // 50``, the same partition in
 the same order. A failure judged at f + 1 is charged to the pre-step frame f, as
 NDM Gym's ``f_now`` and ``reset_fail_share`` do.
 
@@ -784,16 +784,6 @@ class ProbeSweep:
 
 def _build_env(spec: dict[str, Any]):
     """The worker's simulation and env, as the replica readout configures them."""
-    # Match train.py before importing isaaclab.app: its optional isaacsim probe
-    # otherwise bootstraps Kit even for Newton in a fresh worker process.
-
-    from imitationlab.runners.runtime_bootstrap import (
-        install_kit_import_guard,
-        requested_backend,
-    )
-
-    if requested_backend(spec["overrides"]) == "newton":
-        install_kit_import_guard()
     from imitationlab.runners.launch_compat import add_launcher_args
     from isaaclab_tasks.utils import setup_preset_cli
 
@@ -830,12 +820,12 @@ def worker(qdir: str, spec_path: str) -> None:
     parent = os.getppid()
     env_cfg, args = _build_env(spec)
     import gymnasium as gym
-    from isaaclab.app import launch_simulation
+    from imitationlab.runners.launch_compat import launch_task
 
-    with launch_simulation(env_cfg, args):
+    with launch_task(env_cfg, args):
         from imitationlab.algorithms.common.model_based.learner import deployed_policy
 
-        env = gym.make(spec["task"], cfg=env_cfg).unwrapped
+        env = gym.make(spec["task"], cfg=env_cfg).unwrapped.imitation_interface
         lengths = env.g1_library.length.cpu().tolist()
         if lengths != spec["lengths"]:
             raise ValueError(

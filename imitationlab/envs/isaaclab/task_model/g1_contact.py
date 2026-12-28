@@ -114,17 +114,18 @@ def _clip_quantile_sorted(
 
 
 @torch.no_grad()
-def reference_contact(library, calibrated: bool, chunk: int = 65536) -> Tensor:
+def reference_contact(library, calibrated: bool, chunk: int | None = None) -> Tensor:
     """Each bank row's reference foot contact (rows, 2), bool: the foot below
     ``CONTACT_Z``; with ``calibrated`` (``mbrl.ref_contact_fix``) below its clip's floor
     (``FLOOR_QUANTILE`` of that foot's height in the clip) plus ``FLOOR_MARGIN`` and
     slower than ``STANCE_SPEED`` horizontally, since the retargeted feet of some clips
     sit about 1 cm higher. Heights and speeds are FK link-origin values of the
     reference rows (``library.gather``)."""
+    device = library.start.device
+    if chunk is None:
+        chunk = 262144 if device.type == "cuda" else 65536
     if chunk <= 0:
         raise ValueError("contact chunk must be positive")
-    feet = library.body_index(FEET)
-    device = library.start.device
     contacts = torch.empty(library.num_rows, 2, device=device, dtype=torch.bool)
     starts = library.start.tolist()
     ends = (library.start + library.length).tolist()
@@ -132,11 +133,11 @@ def reference_contact(library, calibrated: bool, chunk: int = 65536) -> Tensor:
     def read(lo, hi):
         rows = torch.arange(lo, hi, device=device)
         ranks = torch.searchsorted(library.start, rows, right=True) - 1
-        ref = library.gather(ranks, rows - library.start[ranks])
+        ref = library.gather(ranks, rows - library.start[ranks], bodies=FEET)
         return (
             ranks,
-            ref.body_pos[:, feet, 2],
-            ref.body_lin_vel[:, feet, :2].norm(dim=-1),
+            ref.body_pos[..., 2],
+            ref.body_lin_vel[..., :2].norm(dim=-1),
         )
 
     if not calibrated:

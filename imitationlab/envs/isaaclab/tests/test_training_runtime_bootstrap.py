@@ -222,3 +222,22 @@ def test_compute_only_physx_refuses_a_kit_window(monkeypatch, window_argv):
     argv = ["--experimental-compute-only-physx", "physics=physx", *window_argv]
     with pytest.raises(RuntimeError, match="must run headless"):
         module.main(argv)
+
+
+def test_launch_uses_the_original_scene_and_last_overrides(monkeypatch):
+    from types import ModuleType
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from imitationlab.runners import launch_compat
+
+    app = ModuleType("isaaclab.app")
+    seen = []
+    app.launch_simulation = lambda cfg, args: nullcontext((cfg, args))
+    monkeypatch.setitem(sys.modules, "isaaclab.app", app)
+    cfg = SimpleNamespace(scene=SimpleNamespace(num_envs=8))
+    cfg.resolve = lambda: seen.append(cfg.scene.num_envs)
+    cfg.scene.num_envs = 2
+    with launch_compat.launch_task(cfg, {"device": "cpu"}) as (received, args):
+        assert seen == [2]
+        assert received is cfg
+        assert args == {"device": "cpu"}

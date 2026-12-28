@@ -1,16 +1,4 @@
-"""Kit-less tests for the launcher helpers of the Isaac Lab develop API.
-
-``isaaclab.app.add_launcher_args`` imports ``isaacsim`` and so bootstraps the
-Kit kernel. The in-process tests below replace it with a small stand-in so this
-test process stays free of Kit. One subprocess test runs the real function
-under the strict kit-less import guard of ``imitationlab.runners.runtime_bootstrap``.
-
-These tests cover ``imitationlab.runners.launch_compat``. They live here, not in
-``experiments/tests/``, because they import Isaac Lab and so
-need the ``isaaclab`` Pixi environment (``pixi run -e isaaclab test-isaaclab``).
-The default environment, which runs ``pixi run test-experiments``, has no
-Isaac Lab.
-"""
+"""Standalone Isaac Lab launcher and recorder integration."""
 
 from __future__ import annotations
 
@@ -29,23 +17,9 @@ from isaaclab.sim import SimulationCfg
 from isaaclab.utils import configclass
 from imitationlab.runners import launch_compat
 from isaaclab_newton.physics import NewtonCfg
-from isaaclab_physx.physics import PhysxCfg
 
 TASK_ID = "LaunchCompatProbe-v0"
 REPO_ROOT = Path(__file__).resolve().parents[4]
-
-
-def _stand_in_launcher_args(parser: argparse.ArgumentParser) -> None:
-    """Define the launcher arguments these tests read, without importing Kit."""
-    parser.add_argument("--device", type=str, default="cuda:0")
-    parser.add_argument(
-        "--visualizer", "--viz", type=lambda value: value.split(","), default=None
-    )
-
-
-@pytest.fixture(autouse=True)
-def kit_free_launcher_args(monkeypatch):
-    monkeypatch.setattr(isaaclab.app, "add_launcher_args", _stand_in_launcher_args)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -97,14 +71,14 @@ def test_preset_cli_keeps_hydra_tokens_next_to_legacy_flags():
             "agent.logger.backend=",
         ],
     )
-    # The selection becomes a Hydra preset override.
-    assert not hasattr(args, "visualizer")
-    assert remaining == [
+    hydra_tokens = [
         "physics=newton_mjwarp",
         "env.scene.num_envs=16",
         "agent.logger.backend=",
-        "visualizer=newton_gl",
     ]
+    # The flag becomes a preset selector that resolve_task_config applies.
+    assert not hasattr(args, "visualizer")
+    assert remaining == [*hydra_tokens, "visualizer=newton_gl"]
 
 
 @configclass
@@ -232,66 +206,27 @@ def _launch_args(*argv: str) -> argparse.Namespace:
     return args
 
 
-def test_needs_kit_follows_physics_and_visualizer():
-    newton_cfg = _EnvCfg()
-    assert launch_compat.needs_kit(newton_cfg, _launch_args()) is False
+def test_native_launcher_resolves_task_before_starting(monkeypatch):
+    calls = []
+    cfg = _EnvCfg()
+    cfg.resolve = lambda: calls.append(("resolve", cfg.scene.num_envs))
+    cfg.scene.num_envs = 7
+    args = _launch_args("--device", "cpu")
 
-    physx_cfg = _EnvCfg(sim=SimulationCfg(physics=PhysxCfg()))
-    assert launch_compat.needs_kit(physx_cfg, _launch_args()) is True
+    def launch(actual, options):
+        assert actual is cfg and options is args
+        calls.append(("launch", actual.scene.num_envs))
 
-    kit_args = _launch_args("--visualizer", "kit")
-    assert launch_compat.needs_kit(_EnvCfg(), kit_args) is True
-    # scan() rewrites the visualizer selection in place and is idempotent.
-    assert kit_args.visualizer == ["kit"]
-    assert launch_compat.needs_kit(_EnvCfg(), kit_args) is True
-
-
-def test_needs_kit_accepts_a_dict_and_none():
-    assert launch_compat.needs_kit(_EnvCfg(), {"visualizer": ["newton_gl"]}) is False
-    assert launch_compat.needs_kit(_EnvCfg(), None) is False
+    monkeypatch.setattr(isaaclab.app, "launch_simulation", launch)
+    launch_compat.launch_task(cfg, args)
+    assert calls == [("resolve", 7), ("launch", 7)]
 
 
-def test_needs_kit_applies_the_physics_selector_in_place():
-    cfg = _EnvCfg(sim=SimulationCfg(physics=PhysxCfg()))
-    assert launch_compat.needs_kit(cfg, {"physics": "newton_mjwarp"}) is False
-    assert isinstance(cfg.sim.physics, NewtonCfg)
-
-
-def test_needs_kit_counts_an_explicit_experience_and_require_kit():
-    """Both are Kit sources of ``launch_simulation`` that the config scan misses."""
-    assert launch_compat.needs_kit(_EnvCfg(), {"experience": "my.python.kit"}) is True
-    assert launch_compat.needs_kit(_EnvCfg(), {"require_kit": True}) is True
-    # The `AppLauncher` adapter sets require_kit itself. Unset or false values
-    # are not a Kit source.
-    unset = {"experience": "", "require_kit": False}
-    assert launch_compat.needs_kit(_EnvCfg(), unset) is False
-
-
-@pytest.mark.parametrize(
-    ("args", "newton_expected", "physx_expected"),
-    [
-        ({}, False, True),
-        ({"visualizer": ["kit"]}, True, True),
-        ({"visualizer": ["newton_gl"]}, False, True),
-        ({"experience": "my.python.kit"}, True, True),
-        ({"require_kit": True}, True, True),
-        ({"livestream": 1}, True, True),
-        ({"physics": "newton_mjwarp"}, False, False),
-    ],
-    ids=lambda value: (
-        ",".join(f"{key}={item}" for key, item in value.items()) or "none"
-        if isinstance(value, dict)
-        else None
-    ),
-)
-@pytest.mark.parametrize("physics_cfg", [NewtonCfg, PhysxCfg])
-def test_needs_kit_follows_the_launcher_inputs(
-    args, newton_expected, physx_expected, physics_cfg
-):
-    """Run this test after every ``pixi update isaaclab``: it catches drift."""
-    cfg = _EnvCfg(sim=SimulationCfg(physics=physics_cfg()))
-    expected = newton_expected if physics_cfg is NewtonCfg else physx_expected
-    assert launch_compat.needs_kit(cfg, dict(args)) is expected
+def test_native_validation_preserves_resolved_physics():
+    cfg = _EnvCfg()
+    nodes = isaaclab.app.validate_launch(cfg, {"physics": "newton_mjwarp"})
+    assert any(node is cfg.sim for node in nodes)
+    assert any(node is cfg.sim.physics for node in nodes)
 
 
 def _video_cfg(num_envs: int) -> types.SimpleNamespace:
@@ -311,17 +246,22 @@ def test_attach_video_recorder_builds_recorder_and_headless_visualizer(tmp_path)
     assert out_dir.is_absolute() and out_dir.is_dir()
 
     (recorder,) = cfg.video_recorders
-    assert recorder.source == "viz:newton_gl"
+    assert recorder.source == "visualizer:newton_gl"
     assert recorder.output_dir == str(out_dir)
     assert (recorder.video_length, recorder.video_interval) == (120, 0)
 
-    # The default settings-only declaration stays for ``--visualizer``.
-    settings, visualizer = cfg.sim.visualizer_cfgs
-    assert not settings.backend
-    assert visualizer.backend.visualizer_type == "newton_gl"
+    # SimulationCfg's default declaration (settings only, no backend) stays;
+    # --viz expands it, and the simulation builds no viewer from it.
+    from isaaclab_visualizers.newton import NewtonGLBackendCfg
+
+    settings_only, visualizer = cfg.sim.visualizer_cfgs
+    assert settings_only.backend == []
+    assert visualizer.backend.visualizer_type == NewtonGLBackendCfg().visualizer_type
     assert visualizer.headless is True
     assert visualizer.visible_env_indices == list(range(8))
-    assert visualizer.window.size == (1280, 720)
+    assert tuple(visualizer.window.size) == (1280, 720)
+    # A recorded run draws the robot's visual meshes, not its colliders.
+    assert cfg.sim.physics.load_visual_shapes is True
 
 
 def test_attach_video_recorder_takes_camera_overrides_and_keeps_other_visualizers(
@@ -352,7 +292,7 @@ def test_attach_video_recorder_takes_camera_overrides_and_keeps_other_visualizer
     assert visualizer is not old_gl and len(cfg.sim.visualizer_cfgs) == 2
     assert visualizer.eye == (3.0, 3.0, 2.0)
     assert visualizer.lookat == (0.0, 0.0, 1.0)
-    assert visualizer.window.size == (640, 480)
+    assert tuple(visualizer.window.size) == (640, 480)
     assert visualizer.headless is True
     visible = visualizer.visible_env_indices
     assert visible is not None and len(visible) == 16
@@ -363,6 +303,7 @@ def test_attach_video_recorder_takes_camera_overrides_and_keeps_other_visualizer
 def test_attach_video_recorder_retires_clips_of_earlier_runs(tmp_path):
     """A reused directory must hold only the clips of the new run."""
     (tmp_path / "clip_0000.mp4").write_bytes(b"old")
+    (tmp_path / "rl-video-step-0.mp4").write_bytes(b"older")
     (tmp_path / "notes.txt").write_text("keep")
 
     launch_compat.attach_video_recorder(
@@ -373,7 +314,10 @@ def test_attach_video_recorder_retires_clips_of_earlier_runs(tmp_path):
     assert list(tmp_path.rglob("*.mp4")) == []
     assert (tmp_path / "notes.txt").read_text() == "keep"
     retired = sorted(path.name for path in tmp_path.glob("*.superseded-*"))
-    assert [name.split(".superseded-")[0] for name in retired] == ["clip_0000.mp4"]
+    assert [name.split(".superseded-")[0] for name in retired] == [
+        "clip_0000.mp4",
+        "rl-video-step-0.mp4",
+    ]
     (old_clip,) = tmp_path.glob("clip_0000.mp4.superseded-*")
     assert old_clip.read_bytes() == b"old"
 
@@ -432,9 +376,9 @@ def test_attach_video_recorder_gives_each_prefix_its_own_clip_names(tmp_path):
     assert (tmp_path / "kneel_sonic_0000.mp4").read_bytes() == b"sonic"
 
 
-def test_attach_video_recorder_retires_only_the_clips_of_its_label(tmp_path):
-    (tmp_path / "kneel_ours_0000.mp4").write_bytes(b"earlier run")
-    (tmp_path / "kneel_sonic_0000.mp4").write_bytes(b"other label")
+def test_attach_video_recorder_retires_the_old_name_of_a_label(tmp_path):
+    (tmp_path / "kneel_ours-step-0.mp4").write_bytes(b"old RecordVideo name")
+    (tmp_path / "kneel_sonic-step-0.mp4").write_bytes(b"other label")
 
     launch_compat.attach_video_recorder(
         _video_cfg(4),
@@ -444,8 +388,8 @@ def test_attach_video_recorder_retires_only_the_clips_of_its_label(tmp_path):
         output_filename_prefix="kneel_ours",
     )
 
-    assert not (tmp_path / "kneel_ours_0000.mp4").exists()
-    assert (tmp_path / "kneel_sonic_0000.mp4").exists()
+    assert not (tmp_path / "kneel_ours-step-0.mp4").exists()
+    assert (tmp_path / "kneel_sonic-step-0.mp4").exists()
 
 
 @pytest.mark.parametrize("prefix", ["", "../escape", "a/b", ".hidden", "with space"])
@@ -469,86 +413,29 @@ def test_attach_video_recorder_rejects_bad_clip_timing(tmp_path):
         )
 
 
-def test_attach_video_recorder_drops_only_the_gl_backend_of_a_shared_declaration(
-    tmp_path,
-):
-    from isaaclab.visualizers.visualizer_cfg import VisualizerCfg
-    from isaaclab_visualizers.newton import NewtonGLBackendCfg
-    from isaaclab_visualizers.rerun import RerunBackendCfg
+def test_attached_recorder_survives_the_launcher_scan(tmp_path):
+    """The launcher must keep the recorder and its headless GL visualizer.
 
-    cfg = _video_cfg(num_envs=4)
-    shared = VisualizerCfg(backend=[NewtonGLBackendCfg(), RerunBackendCfg()])
-    settings_only = VisualizerCfg()
-    cfg.sim.visualizer_cfgs = [shared, settings_only]
-
-    launch_compat.attach_video_recorder(
-        cfg, output_dir=tmp_path, video_length=10, video_interval=0
-    )
-    kept, settings, recorded = cfg.sim.visualizer_cfgs
-    assert kept.backend.visualizer_type == "rerun"
-    assert settings is settings_only
-    assert recorded.backend.visualizer_type == "newton_gl"
-
-
-def test_a_gl_selection_opens_a_window_next_to_the_recorder(tmp_path):
-    from isaaclab.app import validate_launch
-
-    cfg = _video_cfg(num_envs=4)
-    launch_compat.attach_video_recorder(
-        cfg, output_dir=tmp_path, video_length=10, video_interval=0
-    )
-    _, kit_sources = validate_launch(cfg, {"visualizer": ["newton_gl"]})
-    assert kit_sources == ()
-    assert sorted(
-        (viewer.backend.visualizer_type, viewer.headless)
-        for viewer in cfg.sim.visualizer_cfgs
-    ) == [("newton_gl", False), ("newton_gl", True)]
-
-
-def test_attached_recorder_survives_the_launcher_validation(tmp_path):
-    """The launcher must find the recorder and keep a headless GL visualizer."""
-    from isaaclab.app import validate_launch
-
+    Without ``--visualizer`` the simulation builds the configured visualizers,
+    so the recorder finds its ``newton_gl`` source. The launch writes the
+    recorder source in its canonical ``viz:`` form.
+    """
     cfg = _video_cfg(num_envs=4)
     launch_compat.attach_video_recorder(
         cfg, output_dir=tmp_path, video_length=10, video_interval=0, eye=(2.0, 2.0, 2.0)
     )
+    from isaaclab.app import validate_launch
+    from isaaclab_visualizers.newton import NewtonGLBackendCfg
+
+    expected_viz_type = NewtonGLBackendCfg().visualizer_type
     args = _launch_args()
-    assert launch_compat.needs_kit(cfg, args) is False
-    _, kit_sources = validate_launch(cfg, args)
-    assert kit_sources == ()
-    assert cfg.video_recorders[0].source == "viz:newton_gl"
-    (resolved,) = cfg.sim.visualizer_cfgs
-    assert resolved.backend.visualizer_type == "newton_gl"
-    assert resolved.headless is True
-    assert resolved.eye == (2.0, 2.0, 2.0)
-
-
-def test_recorder_attached_inside_launch_simulation_keeps_a_headless_gl_visualizer(
-    tmp_path,
-):
-    """``train_impl.py`` attaches the recorder inside the ``launch_simulation`` block.
-
-    The recorder source is ``viz:newton_gl``, which needs no Kit. The launch has
-    then already resolved the visualizers, and the attached ones must still be
-    what the env builds: one headless GL visualizer and one recorder.
-    """
-    from isaaclab.app import launch_simulation
-
-    cfg = _video_cfg(num_envs=4)
-    args = _launch_args()
-    with launch_simulation(cfg, args):
-        launch_compat.attach_video_recorder(
-            cfg, output_dir=tmp_path, video_length=10, video_interval=0
-        )
-
-    (recorder,) = cfg.video_recorders
-    assert recorder.source == "viz:newton_gl"
+    isaaclab.app.validate_launch(cfg, vars(args))
+    assert cfg.video_recorders[0].source == f"viz:{expected_viz_type}"
+    assert validate_launch(cfg, vars(args))
     (visualizer,) = cfg.sim.visualizer_cfgs
-    assert visualizer.backend.visualizer_type == "newton_gl"
+    assert visualizer.backend.visualizer_type == expected_viz_type
     assert visualizer.headless is True
-    # Another scan after the launch still needs no Kit.
-    assert launch_compat.needs_kit(cfg, args) is False
+    assert visualizer.eye == (2.0, 2.0, 2.0)
 
 
 def _run_python(code: str) -> subprocess.CompletedProcess:
@@ -574,7 +461,7 @@ def test_importing_the_module_does_not_load_kit_or_usd():
         # A pxr import before Kit starts breaks the Kit USD extensions. The
         # Isaac Lab task registration imports pxr, so it must stay out.
         early = [
-            name for name in ("pxr", "imitationlab.envs.isaaclab.tasks")
+            name for name in ("pxr", "isaaclab_imitation", "imitationlab.envs.isaaclab.tasks")
             if name in sys.modules
         ]
         assert not early, early
@@ -585,40 +472,80 @@ def test_importing_the_module_does_not_load_kit_or_usd():
     assert "import ok" in result.stdout
 
 
-def test_real_launcher_args_run_under_the_strict_kitless_guard():
-    result = _run_python(
-        """
-        import argparse
-        from types import SimpleNamespace
+def test_attach_video_recorder_can_path_trace(tmp_path):
+    import isaaclab_visualizers.newton as newton_viz
 
-        from imitationlab.runners.runtime_bootstrap import (
-            assert_kit_not_loaded,
-            install_kit_import_guard,
-        )
-
-        install_kit_import_guard()
-        from isaaclab.sim import SimulationCfg
-        from imitationlab.runners import launch_compat
-        from isaaclab_newton.physics import NewtonCfg
-        from isaaclab_tasks.utils import setup_preset_cli
-
-        parser = argparse.ArgumentParser()
-        launch_compat.add_launcher_args(parser)
-        args, remaining = setup_preset_cli(
-            parser,
-            ["--headless", "--enable-cameras", "--viz", "newton_gl",
-             "physics=newton_mjwarp", "env.scene.num_envs=16"],
-        )
-        assert args.headless is True and args.enable_cameras is True
-        assert remaining == [
-            "physics=newton_mjwarp", "env.scene.num_envs=16", "visualizer=newton_gl"
-        ]
-
-        cfg = SimpleNamespace(sim=SimulationCfg(physics=NewtonCfg()))
-        assert launch_compat.needs_kit(cfg, args) is False
-        assert_kit_not_loaded()
-        print("guard ok")
-        """
+    cfg = _video_cfg(num_envs=1)
+    launch_compat.attach_video_recorder(
+        cfg, output_dir=tmp_path, video_length=10, video_interval=0, renderer="rtx"
     )
-    assert result.returncode == 0, result.stderr[-2000:]
-    assert "guard ok" in result.stdout
+    (recorder,) = cfg.video_recorders
+    assert recorder.source == "visualizer:newton_rtx"
+    visualizer = cfg.sim.visualizer_cfgs[-1]
+    if hasattr(newton_viz, "NewtonRTXBackendCfg"):
+        assert visualizer.backend.visualizer_type == "newton_rtx"
+        settings = visualizer.backend.render_settings
+    else:
+        assert visualizer.backend.visualizer_type == "newton"
+        assert visualizer.backend.initial_renderer == "rtx"
+        settings = visualizer.backend.rtx_render_settings
+    assert visualizer.headless
+    assert settings["omni:rtx:pt:denoising:enabled"] == ("Bool", True)
+    with pytest.raises(ValueError, match="renderer"):
+        launch_compat.attach_video_recorder(
+            cfg, output_dir=tmp_path, video_length=10, video_interval=0, renderer="x"
+        )
+
+
+def test_headless_visualizer_cfg_splits_view_and_backend_fields():
+    from isaaclab_visualizers.newton import NewtonGLBackendCfg
+
+    visualizer = launch_compat.headless_visualizer_cfg(
+        "gl",
+        window_width=640,
+        window_height=480,
+        eye=(1.0, 2.0, 3.0),
+        show_collision=True,
+        streaming_view=False,
+        headless=False,
+    )
+    assert visualizer.backend.visualizer_type == NewtonGLBackendCfg().visualizer_type
+    assert tuple(visualizer.window.size) == (640, 480)
+    assert visualizer.eye == (1.0, 2.0, 3.0)
+    assert visualizer.headless is True
+    assert visualizer.streaming_view is False
+    assert visualizer.backend.show_collision is True
+    with pytest.raises(ValueError, match="renderer"):
+        launch_compat.headless_visualizer_cfg("x")
+
+
+def test_headless_visualizer_cfg_refuses_unknown_fields():
+    for field in ("rtx_environment", "update_frequency", "no_such_field"):
+        with pytest.raises(TypeError, match=field):
+            launch_compat.headless_visualizer_cfg("rtx", **{field: 1})
+
+
+def test_attach_video_recorder_keeps_the_other_backends_of_a_declaration(tmp_path):
+    """A declaration may list several backends or none (settings only)."""
+    from isaaclab.visualizers.visualizer_cfg import VisualizerCfg
+    from isaaclab_visualizers.newton import NewtonGLBackendCfg
+    from isaaclab_visualizers.rerun import RerunBackendCfg
+
+    both = VisualizerCfg(
+        backend=[NewtonGLBackendCfg(), RerunBackendCfg()], eye=(5.0, 5.0, 5.0)
+    )
+    settings_only = VisualizerCfg(eye=(6.0, 6.0, 6.0))
+    gl_only = VisualizerCfg(backend=NewtonGLBackendCfg())
+    cfg = _video_cfg(num_envs=4)
+    cfg.sim.visualizer_cfgs = [both, settings_only, gl_only]
+    launch_compat.attach_video_recorder(
+        cfg, output_dir=tmp_path, video_length=10, video_interval=0
+    )
+    rerun_only, kept_settings, recorder_viz = cfg.sim.visualizer_cfgs
+    assert [b.visualizer_type for b in rerun_only.backend] == ["rerun"]
+    assert rerun_only.eye == (5.0, 5.0, 5.0)
+    assert kept_settings is settings_only
+    assert (
+        recorder_viz.backend.visualizer_type == NewtonGLBackendCfg().visualizer_type
+        and recorder_viz.headless
+    )

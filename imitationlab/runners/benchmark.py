@@ -163,7 +163,6 @@ def child(command: list[str], log: Path, timeout: float) -> dict:
     env = dict(
         os.environ,
         TERM=os.environ.get("TERM") or "xterm",
-        OMNI_KIT_ACCEPT_EULA="YES",
         PYTHONUNBUFFERED="1",
     )
     for key in (

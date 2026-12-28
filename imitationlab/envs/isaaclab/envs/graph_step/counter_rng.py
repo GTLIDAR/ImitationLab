@@ -1,10 +1,8 @@
 """Counter-based random numbers keyed per environment.
 
-Reset-time draws in the eager env come from one shared generator stream and
-are shaped by how many environments reset this step (``sample_uniform((k,
-6))``), so every draw depends on which other environments happened to reset.
-The masked step instead derives each environment's numbers from a hash of
-``(seed, stream, env index, per-env counter, column)``: a pure function, so
+Each draw is a pure function of the seed, stream, environment index,
+per-environment counter and column. This keeps resets reproducible across
+eager and captured steps.
 
 - an environment's reset noise depends only on its own episode count;
 - computing all ``N`` rows and selecting the resetting ones gives exactly the
@@ -24,7 +22,7 @@ import torch
 _MASK64 = (1 << 64) - 1
 
 
-# Streams of the G1 episode starts. Changing a value changes the random draws.
+# Episode start streams for G1. Changing a value changes the draws.
 STREAM_RESET_BIN = 1
 STREAM_RESET_FRAME = 2
 
@@ -115,4 +113,11 @@ def uniform_range(
     return lower + (upper - lower) * u
 
 
-__all__ = ["hash_keys", "splitmix64", "uniform", "uniform_range"]
+__all__ = [
+    "STREAM_RESET_BIN",
+    "STREAM_RESET_FRAME",
+    "hash_keys",
+    "splitmix64",
+    "uniform",
+    "uniform_range",
+]

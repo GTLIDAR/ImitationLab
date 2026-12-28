@@ -60,18 +60,22 @@ import gymnasium as gym
 import torch
 
 import imitationlab.envs.isaaclab.tasks  # registers imitation-g1-v1
-from imitationlab.envs.isaaclab.tasks.mdp2.g1 import build_cfg
+from imitationlab.envs.isaaclab.tasks.locomotion.config.g1.g1_env_cfg import ImitationG1EnvCfg
+from imitationlab.runners.launch_compat import launch_task
 
-cfg = build_cfg(os.environ["IMITATIONLAB_G1_MANIFEST"], 4)
-env = gym.make("imitation-g1-v1", cfg=cfg).unwrapped
-try:
-    obs, _ = env.reset()
-    for _ in range(6):
-        action = torch.zeros(env.num_envs, 29, device=env.device)
-        obs, reward, terminated, truncated, info = env.step(action)
-    print(obs["policy"]["features"].shape, env.num_graphs)
-finally:
-    env.close()
+cfg = ImitationG1EnvCfg()
+cfg.data.manifest = os.environ["IMITATIONLAB_G1_MANIFEST"]
+cfg.scene.num_envs = 4
+with launch_task(cfg, {"headless": True}):
+    env = gym.make("imitation-g1-v1", cfg=cfg).unwrapped
+    try:
+        obs, _ = env.reset()
+        for _ in range(6):
+            action = torch.zeros(env.num_envs, 29, device=env.device)
+            obs, reward, terminated, truncated, info = env.step(action)
+        print(obs["policy"]["features"].shape)
+    finally:
+        env.close()
 PY
 ```
 

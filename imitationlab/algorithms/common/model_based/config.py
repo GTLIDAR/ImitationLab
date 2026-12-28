@@ -86,6 +86,10 @@ class ModelBasedConfig:
     """With ``contact_reward``: the reference's foot contact from each clip's own
     floor instead of a fixed height (NDM Gym's ``--ref_contact_fix``, from
     BlinkMimic). Passed to the task with ``contact_reward``."""
+    leg_clearance_weight: float = field(default=0.0, kw_only=True)
+    """Actor-only G1 clearance penalty on imagined states in maximum step rewards."""
+    leg_clearance_margin: float = field(default=0.05, kw_only=True)
+    """Start penalizing predicted left-right leg gaps below this many metres."""
     goal_table: bool = False
     """Compute the policy goal of every reference frame once and read its row, in
     the env and the model alike. Outside compiled code, the numbers of the
@@ -104,6 +108,8 @@ class ModelBasedConfig:
     """Clamp on executed actions."""
     replay_steps: int = 1000
     """Ring length per env."""
+    replay_host_mapped: bool = field(default=False, kw_only=True)
+    """Keep context, previous and policy actions in mapped host memory on CUDA."""
 
     # -- dynamics model -----------------------------------------------------
     dynamics_hidden: list[int] = field(default_factory=lambda: [2048, 2048, 2048])
@@ -119,6 +125,9 @@ class ModelBasedConfig:
     dynamics_grad_clip_norm: float = 1.0
     dynamics_warmup_iters: int = 500
     """Dynamics-model-only iterations before the first policy update."""
+    dynamics_huber_delta: float = field(default=0.0, kw_only=True)
+    """Positive delta fits normalized rollout errors with twice the Huber loss.
+    Zero keeps squared error."""
     dynamics_model: str = "mlp"
     """``mlp``: SuperMimic's ``DynamicsModel``. ``diffsr``: ``DiffSRDynamics``
     with its mean read-out W phi + b as f, phi trained by the denoising loss on
@@ -140,6 +149,12 @@ class ModelBasedConfig:
     it. A non-finite or pushed final state is not fit (``dynamics/terminal_nonfinite``
     counts the first kind per step with an ended episode), and real windows
     (``actor_source``, ``critic_source``) keep their own episode masks."""
+    dynamics_fused_feet: bool = field(default=False, kw_only=True)
+    """Fuse G1 sole kinematics and their first-order VJP on CUDA during training."""
+    dynamics_foot_support: bool = field(default=False, kw_only=True)
+    """Append G1 sole approach and slip features to the drive-error dynamics model."""
+    dynamics_drive_error: bool = field(default=False, kw_only=True)
+    """Append the per-joint target minus measured position to G1 model inputs."""
     dynamics_structured: bool = False
     """Semi-implicit dynamics model (NDM Gym's ``--wm_structured``, from BlinkMimic): the
     network outputs the velocity increments and, for the positions, corrections on top
@@ -167,6 +182,9 @@ class ModelBasedConfig:
 
     # -- imagination / actor --------------------------------------------------
     horizon: int = 32
+    short_horizon_iters: int = field(default=0, kw_only=True)
+    """Use 16 imagined steps for both actor and critic for the first N training
+    iterations, then 32. Zero keeps the configured horizon throughout."""
     imagine_batch: int = 4096
     gamma: float = 0.99
     gae_lambda: float = 0.95
@@ -192,6 +210,22 @@ class ModelBasedConfig:
     The rollout still runs ``horizon`` steps for the critic's TD(lambda)
     targets, so a smaller value shortens only the actor's gradient path
     (ablation: ``horizon`` alone shortens both)."""
+    actor_drift_weight: float = field(default=0.0, kw_only=True)
+    """Maximum deduction from the G1 imagined actor return for root displacement
+    error, averaged over the actor horizon with an 8 cm width."""
+    actor_drift_mode: str = field(default="exp", kw_only=True)
+    """Displacement penalty shape for ``actor_drift_weight``: ``exp`` (bounded
+    Gaussian), ``huber`` (nonsaturating pseudo-Huber), or ``huber_regime``
+    (pseudo-Huber plus low-hold XY and inversion-tilt weighting)."""
+    actor_local_aux_weight: float = field(default=0.0, kw_only=True)
+    """Weight on the auxiliary log-scaled 14-body root-relative position loss
+    added to G1 imagined actor returns (0 disables it)."""
+    tracking_batch_steps: int = field(default=1, kw_only=True)
+    """Score this many consecutive G1 pathwise steps together. One keeps
+    tracking and termination inside the recurrent step."""
+    critic_local_aux: bool = field(default=False, kw_only=True)
+    """Include ``actor_local_aux_weight * local_aux`` in the imagined rewards
+    used to fit the critic's TD(lambda) targets so V(s_H) aligns with the actor."""
     actor_estimator: str = "pathwise"
     """``pathwise``: the actor's gradient flows through the model's Jacobians
     (SuperMimic, SVG). ``score_function``: the same imagined rollouts run on
@@ -277,6 +311,12 @@ class ModelBasedConfig:
     actor_grad_clip_value: float = 0.1
     actor_output_scale: float = 0.01
     """Gain on the actor's last-layer initialization."""
+    actor_mirror_symmetry: bool = field(default=False, kw_only=True)
+    """Project the flat explicit G1 actor weights, gradients and input statistics
+    onto exact left-right reflection equivariance."""
+    actor_parity: bool = field(default=False, kw_only=True)
+    """Use even/odd blocks of a paired flat actor for imagined BPTT only.
+    Raw split-gradient diagnostics precede projection and change coordinates."""
     actor_residual: bool = False
     """The actor outputs an offset about the reference pose of frame f + 1 (NDM
     Gym's ``--sm_residual``): the action is ``actor(obs) + task.reference_setpoint(obs)``,
@@ -310,6 +350,14 @@ class ModelBasedConfig:
     update; 0 is off. Collection and imagination use the live actor. The
     checkpoint's ``policy_state_dict`` holds the average, which is what
     evaluators score; ``policy_live_state_dict`` holds the live actor."""
+    actor_ema_extra: list[float] = field(default_factory=list, kw_only=True)
+    """Decays of further averages of the same live actor, which nothing in training
+    reads. A checkpoint holds each under ``extra_policy_state_dicts``, keyed by
+    ``str(decay)``; ``deployed_policy(..., ema_key="0.999")`` builds one, so decays
+    compare within one run."""
+    replay_risk_share: float = field(default=0.0, kw_only=True)
+    """Fraction of imagination starts reserved for replay rows with observed
+    termination risk above 0.5 eight steps later. Unused slots stay uniform."""
 
     # -- critic -----------------------------------------------------------------
     critic_hidden: list[int] = field(default_factory=lambda: [512, 256])
@@ -323,6 +371,9 @@ class ModelBasedConfig:
     critic's gradient steps per env frame; 10 / 3 / 1 reproduces PPO
     combo50b's 3 full-batch steps per 24-step rollout (ablation)."""
     critic_grad_clip_norm: float = 1.0
+    critic_hl_gauss: bool = field(default=False, kw_only=True)
+    """Fit scalar TD targets with HL-Gauss (64 bins over [-4, 4], sigma 0.75 bins).
+    Bootstraps and policy gradients use the expected value."""
 
     ac_update_backend: str = "torch"
     """Compiled MLX pathwise updates on explicit imagined trajectories on MPS."""
@@ -335,8 +386,12 @@ class ModelBasedConfig:
     fused_adam: bool = False
     """Fused Adam kernels for every optimizer: one launch per step. Changes
     rounding, so a resumed run must match its checkpoint."""
+    lr_cosine_start_iter: int = field(default=0, kw_only=True)
+    """Hold the base learning rate until this update before cosine decay."""
     lr_cosine_iters: int = 250_000
     lr_final_ratio: float = 0.03
+    actor_lr_final_ratio: float | None = field(default=None, kw_only=True)
+    """Optional actor-only cosine floor relative to actor_lr. Defaults to lr_final_ratio."""
     bf16: bool = True
     """bf16 autocast for the MLP matmuls (integration, FK, reward stay fp32)."""
     compile: bool = False
@@ -348,8 +403,7 @@ class ModelBasedConfig:
     any other agent in the process gets it too. Changes rounding."""
     compile_eager: bool = False
     """Also compile what runs eagerly around the compiled steps: the critic's
-    input, the features of the dynamics-model normalizers and the env's collection
-    reward, each with ``dynamic=False``. Changes rounding."""
+    input, dynamics-model normalization features and collection features, each with ``dynamic=False``. Changes rounding."""
     combo_kernels: bool = False
     """Inductor launches independent kernels of a compiled graph together.
     Process-wide. On an RTX A4500 at the default sizes one measurement had it
@@ -395,6 +449,8 @@ class ModelBasedConfig:
     (``rand * n``): the same distribution as ``torch.randint``, another random stream,
     so a run is not bit for bit the one without it."""
     log_interval_iters: int = 50
+    log_split_gradients: bool = field(default=False, kw_only=True)
+    """Log separate pathwise gradient norms for the immediate return and bootstrap."""
     ckpt_light: bool = False
     """Periodic checkpoints (``save_interval``) hold only the deployed policy and
     the counters, as ``policy_step_<frames>.pt``, written by a background
@@ -575,6 +631,144 @@ def validate_options(config: ModelBasedTrainerConfig, task: Any) -> None:
     The default config passes. Env-side pairs belong in ``ImitationG1EnvCfg``.
     """
     mbrl = config.mbrl
+    if not math.isfinite(mbrl.dynamics_huber_delta) or mbrl.dynamics_huber_delta < 0:
+        raise ValueError("mbrl.dynamics_huber_delta must be finite and >= 0.")
+    if mbrl.dynamics_huber_delta and mbrl.dynamics_update_backend != "torch":
+        raise ValueError("mbrl.dynamics_huber_delta requires the Torch rollout loss.")
+    if mbrl.critic_hl_gauss and mbrl.ac_update_backend != "torch":
+        raise ValueError("mbrl.critic_hl_gauss requires a Torch critic.")
+    extra = list(mbrl.actor_ema_extra)
+    if not all(0.0 < decay < 1.0 for decay in extra) or len(set(extra)) != len(extra):
+        msg = f"mbrl.actor_ema_extra must hold distinct decays in (0, 1), got {extra}."
+        raise ValueError(msg)
+    if extra and mbrl.ac_update_backend != "torch":
+        msg = "mbrl.actor_ema_extra needs mbrl.ac_update_backend=torch."
+        raise ValueError(msg)
+    if (
+        mbrl.actor_lr_final_ratio is not None
+        and not 0 <= mbrl.actor_lr_final_ratio <= 1
+    ):
+        raise ValueError("mbrl.actor_lr_final_ratio must be in [0, 1].")
+    if (
+        mbrl.lr_cosine_start_iter
+        and not 0 < mbrl.lr_cosine_start_iter < mbrl.lr_cosine_iters
+    ):
+        raise ValueError(
+            "mbrl.lr_cosine_start_iter must be zero or precede lr_cosine_iters."
+        )
+    if mbrl.dynamics_fused_feet and (
+        not mbrl.dynamics_foot_support
+        or not callable(getattr(task, "bind_fused_feet", None))
+        or mbrl.ac_update_backend != "torch"
+    ):
+        raise ValueError(
+            "mbrl.dynamics_fused_feet requires G1 sole features and first-order Torch updates."
+        )
+    if mbrl.dynamics_foot_support and not mbrl.dynamics_drive_error:
+        raise ValueError(
+            "mbrl.dynamics_foot_support requires mbrl.dynamics_drive_error."
+        )
+    if mbrl.dynamics_drive_error and (
+        not callable(getattr(task, "bind_drive_error", None))
+        or mbrl.dynamics_update_backend != "torch"
+        or mbrl.ac_update_backend != "torch"
+        or mbrl.dynamics_model != "mlp"
+    ):
+        raise ValueError("mbrl.dynamics_drive_error requires G1 and Torch MLP updates.")
+    if not 0.0 < mbrl.leg_clearance_margin <= 0.1:
+        raise ValueError("mbrl.leg_clearance_margin must be in (0, 0.1] metres.")
+    steps = getattr(mbrl, "tracking_batch_steps", 1)
+    if type(steps) is not int or steps < 1 or mbrl.horizon % steps:
+        raise ValueError(
+            "mbrl.tracking_batch_steps must be a positive divisor of horizon."
+        )
+    short = getattr(mbrl, "short_horizon_iters", 0)
+    if type(short) is not int or short < 0:
+        raise ValueError("mbrl.short_horizon_iters must be a nonnegative integer.")
+    if short and not (
+        mbrl.horizon == 32
+        and 16 % steps == 0
+        and mbrl.actor_horizon == 0
+        and mbrl.actor_source == mbrl.critic_source == "imagined"
+        and mbrl.actor_estimator == "pathwise"
+        and mbrl.ac_update_backend == "torch"
+    ):
+        raise ValueError(
+            "mbrl.short_horizon_iters requires imagined pathwise Torch updates, "
+            "horizon=32, actor_horizon=0 and tracking_batch_steps dividing 16."
+        )
+    if steps > 1 and (
+        mbrl.actor_local_aux_weight <= 0
+        or not mbrl.reference_window
+        or mbrl.actor_arch != "flat"
+        or 0 < mbrl.actor_horizon < mbrl.horizon
+    ):
+        raise ValueError(
+            "mbrl.tracking_batch_steps > 1 requires full-horizon flat G1 tracking "
+            "with reference_window and actor_local_aux_weight > 0."
+        )
+    if mbrl.critic_local_aux and mbrl.actor_local_aux_weight <= 0:
+        raise ValueError(
+            "mbrl.critic_local_aux requires positive mbrl.actor_local_aux_weight."
+        )
+    share = getattr(mbrl, "replay_risk_share", 0.0)
+    if not 0 <= share <= 1:
+        raise ValueError("mbrl.replay_risk_share must be in [0, 1].")
+    if share and not (
+        mbrl.no_sync
+        and mbrl.actor_source == "imagined"
+        and mbrl.actor_estimator == "pathwise"
+        and mbrl.ac_update_backend == "torch"
+        and callable(getattr(task, "valid_imagination_start", None))
+        and callable(getattr(task, "termination_risk", None))
+    ):
+        raise ValueError(
+            "mbrl.replay_risk_share needs no_sync imagined pathwise Torch updates, "
+            "a state critic, valid_imagination_start and termination_risk."
+        )
+    if mbrl.actor_drift_mode not in ("exp", "huber", "huber_regime"):
+        raise ValueError(
+            f"mbrl.actor_drift_mode must be 'exp', 'huber' or 'huber_regime', got {mbrl.actor_drift_mode!r}."
+        )
+    if getattr(mbrl, "actor_parity", False) and (
+        not mbrl.actor_mirror_symmetry
+        or mbrl.actor_arch != "flat"
+        or not mbrl.actor_hidden
+        or mbrl.actor_source != "imagined"
+        or mbrl.actor_estimator != "pathwise"
+        or mbrl.ac_update_backend != "torch"
+    ):
+        raise ValueError(
+            "mbrl.actor_parity needs a flat mirrored actor with hidden layers, "
+            "and imagined pathwise Torch updates."
+        )
+    if mbrl.actor_mirror_symmetry and (
+        not callable(getattr(task, "bind_mirror", None))
+        or mbrl.actor_arch != "flat"
+        or not mbrl.actor_hidden
+        or mbrl.goal != "explicit"
+        or mbrl.ac_update_backend != "torch"
+    ):
+        raise ValueError(
+            "mbrl.actor_mirror_symmetry requires a flat explicit G1 actor with bind_mirror and Torch updates."
+        )
+    for option, method in (
+        ("actor_drift_weight", "root_drift"),
+        ("actor_local_aux_weight", "actor_tracking_aux"),
+        ("leg_clearance_weight", "build_leg_clearance"),
+    ):
+        weight = getattr(mbrl, option)
+        if not math.isfinite(weight) or weight < 0:
+            raise ValueError(f"mbrl.{option} must be finite and nonnegative.")
+        if weight and (
+            not callable(getattr(task, method, None))
+            or mbrl.actor_source != "imagined"
+            or mbrl.actor_estimator != "pathwise"
+            or mbrl.ac_update_backend != "torch"
+        ):
+            raise ValueError(
+                f"mbrl.{option} requires G1 imagined pathwise Torch updates."
+            )
     if not 0.0 <= mbrl.actor_ema < 1.0:
         msg = f"mbrl.actor_ema must be in [0, 1), got {mbrl.actor_ema}."
         raise ValueError(msg)
@@ -632,9 +826,6 @@ def validate_options(config: ModelBasedTrainerConfig, task: Any) -> None:
         if mbrl.actor_source == "real" or str(mbrl.actor_estimator) == "rebar":
             msg = "mbrl.reference_window serves imagined rollouts; refused with actor_source=real and rebar."
             raise ValueError(msg)
-    if mbrl.compile_eager and getattr(task, "compile_collection_reward", None) is None:
-        msg = "mbrl.compile_eager compiles the collection reward, which this task cannot reach."
-        raise ValueError(msg)
     if mbrl.goal_table and getattr(task, "goal_depends_on_state", True):
         msg = "mbrl.goal_table needs a task whose goal is a function of the reference frame alone."
         raise ValueError(msg)

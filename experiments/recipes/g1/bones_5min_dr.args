@@ -1,0 +1,43 @@
+# Pure end-to-end 5-minute G1 BONES-SEED training with full Domain Randomization.
+# No post-hoc mining or lookup corrections. Compilation and evaluation excluded from the 300 s clock.
+--num-envs 8192
+env.observation_noise=true
+env.randomize_context=true
+env.reset_noise=true
+env.reset_uniform_bins=true
+env.reset_fail_share=0.15
+env.reset_fail_decay=0.996
+env.reset_discount=0.99
+env.reset_kinematic_prior=true
+env.persist_reset_stats=true
+env.start_gap=0.01
+env.library_host_mapped=false
+env.library_env_window=0
+agent.mbrl.env_steps_per_iter=1.5
+agent.mbrl.dynamics_drive_error=true
+agent.mbrl.dynamics_foot_support=true
+agent.mbrl.imagine_batch=2048
+agent.mbrl.dynamics_batch_size=3072
+agent.mbrl.dynamics_batches_per_iter=3
+agent.mbrl.horizon=32
+agent.mbrl.critic_epochs=1
+agent.mbrl.critic_minibatches=2
+agent.mbrl.critic_lr=0.0008
+agent.mbrl.actor_ema=0.99
+agent.mbrl.actor_lr_mult=6.0
+agent.mbrl.dynamics_lr=0.0008
+agent.mbrl.combo_kernels=true
+agent.mbrl.min_replay_steps=32
+agent.mbrl.compile_eager=true
+agent.mbrl.leg_clearance_weight=1.0
+agent.mbrl.leg_clearance_margin=0.05
+agent.mbrl.actor_residual=true
+agent.mbrl.actor_mirror_symmetry=true
+agent.mbrl.actor_local_aux_weight=0.84
+agent.mbrl.critic_local_aux=true
+agent.mbrl.actor_drift_weight=0.32
+agent.mbrl.actor_drift_mode=huber_regime
+agent.mbrl.sensor_noise=true
+agent.mbrl.lr_cosine_start_iter=3000
+agent.mbrl.lr_cosine_iters=5100
+agent.mbrl.lr_final_ratio=0.2

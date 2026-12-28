@@ -10,6 +10,7 @@ import signal
 import sys
 import uuid
 import warnings
+from contextlib import ExitStack
 from pathlib import Path
 
 import torch
@@ -64,7 +65,7 @@ from isaaclab.envs import (
     ManagerBasedRLEnvCfg,
 )
 from isaaclab.utils.io import dump_yaml
-from imitationlab.envs.isaaclab.contracts.g1_reset_sampling import (
+from imitationlab.envs.isaaclab.motion.adaptive import (
     install_reset_stats_persistence,
 )
 from imitationlab.envs.isaaclab.envs.torchrl_adapter import (
@@ -352,8 +353,9 @@ def train(
     env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg,
     agent_cfg: AlgorithmConfig,
     args_cli: argparse.Namespace,
+    stack: ExitStack,
 ) -> None:
-    """Train an ImitationLab agent inside an already-selected simulation lifecycle."""
+    """Prepare the scene and recorder before starting simulation."""
     # A declared command interface is the authority on every command input key;
     # binding the agent here prevents an env/agent mismatch.
     from imitationlab.runners.env_binding import bind_env_config
@@ -545,7 +547,9 @@ def train(
     if args_cli.algorithm == "MBRL":
         apply_compile_options(agent_cfg.mbrl)
 
-    # create isaac environment
+    from imitationlab.runners.launch_compat import launch_task
+
+    stack.enter_context(launch_task(env_cfg, args_cli))
     env = gym.make(args_cli.task, cfg=env_cfg)
     # Construction resolves runtime bindings (including frozen encoder hashes).
     # Keep the saved environment contract equal to the one actually initialized.

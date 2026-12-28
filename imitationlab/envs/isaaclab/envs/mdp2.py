@@ -1,69 +1,104 @@
-"""Run a tracking TaskCfg with Isaac Lab's native MDP2 lifecycle."""
+"""Run a TaskCfg with Isaac Lab's native MDP2 lifecycle."""
 
-from collections.abc import Callable, Iterable
-from contextlib import AbstractContextManager, nullcontext
+import math
+from collections.abc import Callable
+from contextlib import nullcontext
 from functools import partial
 from itertools import groupby
 from operator import itemgetter
 
+import gymnasium as gym
 import torch
 import warp as wp
-from isaaclab.utils import configclass
-from isaaclab_experimental.envs import MDP2RLEnv, MDP2RLEnvCfg
+from isaaclab.utils.seed import configure_seed
+from isaaclab_experimental.envs import MDP2RLEnv, MDP2RLEnvCfg as MDP2EnvCfg
 
 from imitationlab.envs.isaaclab.envs._mjwarp_compat import install_mjwarp_compat
 
-PostStepHook = Callable[["TrackingEnv", tuple], None]
-"""Called as ``hook(env, step_result)`` after each step. It must not modify the result."""
 
+class MDP2Env(MDP2RLEnv):
+    """Native MDP2 scheduling with the tensor and interface contracts used by our learners."""
 
-@configclass
-class TrackingEnvCfg(MDP2RLEnvCfg):
-    """Optional setup scope after creating the simulator, before building the scene."""
+    terminal_observation_is_post_step = True
+    imitation_interface = None
 
-    scene_context: Callable[[MDP2RLEnv], AbstractContextManager] | None = None
-
-
-class TrackingEnv(MDP2RLEnv):
-    """Preserve upstream scheduling, autoreset and borrowed transition buffers.
-
-    ``post_step_hooks`` are host-side monitors. They live on the instance, not in
-    the config, so the config stays serializable.
-    """
-
-    terminal_observation_is_post_step: bool = True
-    """``extras["final_obs"]`` holds the observations after the step, before reset."""
-
-    post_step_hooks: tuple[PostStepHook, ...] | None = None
-
-    def __init__(
-        self,
-        cfg: TrackingEnvCfg,
-        render_mode: str | None = None,
-        *,
-        post_step_hooks: Iterable[PostStepHook] | None = None,
-        **kwargs,
-    ) -> None:
-        # Must precede the solver's first kernel launch.
+    def __init__(self, cfg: MDP2EnvCfg, render_mode: str | None = None, **kwargs):
+        # Gym callers can supply a config directly, without going through a launcher.
+        if hasattr(cfg, "resolve"):
+            cfg.resolve()
         install_mjwarp_compat()
         super().__init__(cfg, render_mode=render_mode, **kwargs)
-        if post_step_hooks:
-            self.post_step_hooks = tuple(post_step_hooks)
-
-    def add_post_step_hook(self, hook: PostStepHook) -> None:
-        self.post_step_hooks = (*(self.post_step_hooks or ()), hook)
-
-    def step(self, action: torch.Tensor):
-        result = super().step(action)
-        if self.post_step_hooks is not None:
-            for hook in self.post_step_hooks:
-                hook(self, result)
-        return result
+        if hasattr(cfg, "bind"):
+            try:
+                self.imitation_interface = cfg.bind(self)
+            except Exception:
+                super().close()
+                raise
 
     def _init_sim(self) -> None:
         scope = getattr(self.cfg, "scene_context", None)
         with scope(self) if scope else nullcontext():
             super()._init_sim()
+
+    def _build(self, task, previous=None):
+        # Device tables depend on the live scene and must stay out of saved configs.
+        if hasattr(self.cfg, "bind_terms"):
+            task = self.cfg.bind_terms(self, task)
+        super()._build(task, previous)
+
+    @property
+    def max_episode_length(self):
+        limit = super().max_episode_length
+        if math.isfinite(limit):
+            return limit
+        return getattr(self.imitation_interface, "episode_limit", limit)
+
+    def _views(self, buffers):
+        # Expose frames directly in live and terminal observations.
+        observations = super()._views(buffers)
+        if isinstance(observations.get("images"), dict):
+            observations["images"] = observations["images"]["frames"]
+        return observations
+
+    def _bind(self) -> None:
+        super()._bind()
+        spaces = self.single_observation_space.spaces
+        if isinstance(spaces.get("images"), gym.spaces.Dict):
+            spaces["images"] = spaces["images"]["frames"]
+            self.observation_space = gym.vector.utils.batch_space(
+                self.single_observation_space, self.num_envs
+            )
+
+    def reset(self, seed: int | None = None, options: dict | None = None):
+        interface = self.imitation_interface
+        if seed is not None and hasattr(interface, "reseed"):
+            seed = configure_seed(seed)
+            interface.reseed(seed)
+        result = super().reset(seed=seed, options=options)
+        if hasattr(interface, "publish_logs"):
+            interface.publish_logs()
+        return result
+
+    def step(self, action: torch.Tensor):
+        interface = self.imitation_interface
+        if hasattr(interface, "before_step"):
+            interface.before_step()
+        result = super().step(action)
+        if hasattr(interface, "after_step"):
+            interface.after_step()
+        if hasattr(interface, "publish_logs"):
+            interface.publish_logs()
+        if getattr(interface, "clone_transition", False):
+            obs, reward, terminated, truncated, extras = result
+            return obs, reward.clone(), terminated.clone(), truncated.clone(), extras
+        return result
+
+    def close(self) -> None:
+        try:
+            if not self._is_closed and hasattr(self.imitation_interface, "on_close"):
+                self.imitation_interface.on_close()
+        finally:
+            super().close()
 
     def _capture_step(self) -> list[Callable[[], None]]:
         # Isaac Lab 3.1 enters a Torch allocator pool inside Warp capture.

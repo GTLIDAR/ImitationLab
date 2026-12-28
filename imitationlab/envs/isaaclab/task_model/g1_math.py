@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import math
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -121,6 +122,15 @@ REWARD_WEIGHTS = {
     "action_rate": -0.1,
     "joint_limit": -2.0,
 }
+REWARD_STDS = {
+    "body_pos": 0.3,  # m
+    "body_ori": 0.4,  # rad
+    "body_lin_vel": 1.0,  # m/s
+    "body_ang_vel": 3.14,  # rad/s
+    "root_pos": 0.3,  # m
+    "root_ori": 0.4,  # rad
+}
+"""Widths of the Gaussian tracking rewards."""
 
 
 def rotate(rotation: Tensor, vector: Tensor) -> Tensor:
@@ -356,6 +366,23 @@ class G1Mirror:
         self.vector = torch.tensor([1.0, -1.0, 1.0], device=device)
         self.quat = torch.tensor([1.0, -1.0, 1.0, -1.0], device=device)
 
+    def actor_reflection(self) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Signed permutations matching G1MDP.proprio and G1ReferenceLibrary.goal."""
+        v, j = self.vector, self.sign
+        rotation = (v[:, None] * v[:2]).flatten()
+        proprio = (j, j, -v, v, j, rotation)
+        goal = (v, rotation, v, -v, j, j)
+        fields = proprio * 10 + goal * 10
+        indices = []
+        offset = 0
+        for signs in fields:
+            local = (
+                self.perm if signs is j else torch.arange(len(signs), device=v.device)
+            )
+            indices.append(offset + local)
+            offset += len(signs)
+        return torch.cat(indices), torch.cat(fields), self.perm, j
+
     def joints(self, x: Tensor) -> Tensor:
         return x[..., self.perm] * self.sign
 
@@ -410,6 +437,7 @@ class G1ReferenceLibrary:
         host_shared: bool = False,
         shared_file: str = "",
         state_builder=None,
+        _packed_qpos: Tensor | None = None,
     ) -> None:
         """``host_mapped`` (env ``library_host_mapped``): keep ``states`` in host
         memory registered with CUDA (``HostMappedTensor``) and expose its device alias,
@@ -493,6 +521,9 @@ class G1ReferenceLibrary:
             return
 
         def read(span):
+            # Slice packed rows directly so a mapped bank needs no host gather.
+            if _packed_qpos is not None:
+                return _packed_qpos[span]
             index = torch.arange(span.start, span.stop, device=tm.storage_device)
             return tm.rb[index]["qpos"]
 
@@ -567,6 +598,9 @@ class G1ReferenceLibrary:
             SimpleNamespace(trajectory_manager=tm),
             device or qpos.device,
             state_builder=state_builder,
+            _packed_qpos=qpos
+            if isinstance(qpos, Tensor) and qpos.is_contiguous()
+            else None,
             host_mapped=host_mapped,
             managed=managed,
             host_shared=host_shared,
@@ -692,11 +726,7 @@ class G1ReferenceLibrary:
     #: latent task's skill frames f+1..f+10), plus one of margin.
     ENV_LOOKAHEAD = 12
     env_win_active: bool = False
-    env_win_length: int = 0
-    env_win_states: Tensor | None = None  # (N * K, 71)
-    env_win_rows: Tensor | None = None  # (N * K,) bank rows held
-    env_win_base: Tensor | None = None  # (N,) the first frame held per env
-    env_win_rank: Tensor | None = None  # (N,) the clip held per env
+    env_window = None
 
     def env_window_open(self, num_envs: int, length: int) -> None:
         """Hold, per env, ``length`` consecutive rows of its clip on the device: the
@@ -714,44 +744,26 @@ class G1ReferenceLibrary:
             raise ValueError(
                 f"library_env_window needs at least {self.ENV_LOOKAHEAD + 2} frames, got {length}."
             )
-        n, k = int(num_envs), int(length)
-        self.env_win_length = k
-        self.env_win_states = torch.zeros(
-            n * k, self.states.shape[1], device=self.device
+        from imitationlab.envs.isaaclab.motion import MotionWindow
+
+        window = self.env_window = MotionWindow(
+            self.start,
+            self.length,
+            {"states": self.states},
+            num_envs,
+            length,
+            self.ENV_LOOKAHEAD,
         )
-        self.env_win_rows = torch.zeros(n * k, dtype=torch.long, device=self.device)
-        self.env_win_base = torch.zeros(n, dtype=torch.long, device=self.device)
-        self.env_win_rank = torch.zeros(n, dtype=torch.long, device=self.device)
-        self.env_window_refill(
-            torch.ones(n, dtype=torch.bool, device=self.device),
-            self.env_win_rank,
-            self.env_win_base,
-        )
+        window.advance(torch.zeros_like(window.rank), window.base)
 
     def env_window_refill(self, mask: Tensor, rank: Tensor, frame: Tensor) -> None:
-        """Rows ``frame .. frame + K - 1`` of clip ``rank`` into the chunks of the envs
-        where ``mask`` (N,) is true; the other chunks stay. All (N,), device-side, no
-        host read: capturable."""
-        k = self.env_win_length
-        frames = frame.unsqueeze(1) + torch.arange(k, device=frame.device)
-        rows, _ = self._bank_index(rank, frames)
-        rows = rows.reshape(-1)
-        rowmask = mask.unsqueeze(1).expand(-1, k).reshape(-1)
-        _masked_rows_into(self.env_win_states, self.states, rows, rowmask)
-        torch.where(rowmask, rows, self.env_win_rows, out=self.env_win_rows)
-        torch.where(mask, frame, self.env_win_base, out=self.env_win_base)
-        torch.where(mask, rank, self.env_win_rank, out=self.env_win_rank)
+        self.env_window.advance(rank, frame, mask)
 
     def env_window_advance(self, rank: Tensor, frame: Tensor) -> None:
-        """Refill the envs whose cursor (``rank``, ``frame``, both (N,)) left the held
-        clip or got within the look-ahead of the chunk's end."""
-        need = (
-            frame - self.env_win_base > self.env_win_length - 1 - self.ENV_LOOKAHEAD
-        ) | (rank != self.env_win_rank)
-        self.env_window_refill(need, rank, frame)
+        self.env_window.advance(rank, frame)
 
     def env_window_activate(self, on: bool) -> None:
-        if on and self.env_win_length == 0:
+        if on and self.env_window is None:
             raise RuntimeError("env_window_activate: open the env window first.")
         self.env_win_active = bool(on)
 
@@ -760,7 +772,7 @@ class G1ReferenceLibrary:
         if self.win_active:
             return self.win_rows[index]
         if self.env_win_active and self._env_indexed:
-            return self.env_win_rows[index]
+            return self.env_window.rows[index]
         return index
 
     _env_indexed: bool = False  # the last ``_index`` call used the env chunk
@@ -769,7 +781,7 @@ class G1ReferenceLibrary:
         if self.win_active:
             return self.win_states[index]
         if self.env_win_active and self._env_indexed:
-            return self.env_win_states[index]
+            return self.env_window.fields["states"][index]
         return self.states[index]
 
     def _bank_index(self, rank: Tensor, frame: Tensor) -> tuple[Tensor, Tensor]:
@@ -790,20 +802,20 @@ class G1ReferenceLibrary:
             return self.win_start[rank] + frame.clamp_min(0).minimum(length - 1), (
                 frame >= 0
             ) & (frame < length)
-        n = 0 if self.env_win_base is None else self.env_win_base.shape[0]
+        n = 0 if self.env_window is None else len(self.env_window.base)
         if self.env_win_active and rank.shape[0] == n and frame.shape[0] == n:
             # One row per env in env order: the chunk index ``slot * K + (frame -
             # base)``; a frame past the clip's end clamps to its last row, which the
             # chunk holds as the bank does (``env_window_refill`` gathered it clamped).
             self._env_indexed = True
-            k = self.env_win_length
+            k = self.env_window.size
             slots = torch.arange(n, device=rank.device).view(
                 n, *([1] * (rank.ndim - 1))
             )
             length = self.length[rank]
-            held = frame.clamp_min(0).minimum(length - 1) - self.env_win_base.view_as(
-                slots
-            )
+            held = frame.clamp_min(0).minimum(
+                length - 1
+            ) - self.env_window.base.view_as(slots)
             return slots * k + held.clamp(0, k - 1), (frame >= 0) & (frame < length)
         self._env_indexed = False
         return self._bank_index(rank, frame)
@@ -814,17 +826,26 @@ class G1ReferenceLibrary:
 
     state = ref_state
 
-    def gather(self, rank: Tensor, frame: Tensor) -> G1ReferenceFrames:
+    def gather(
+        self, rank: Tensor, frame: Tensor, *, bodies: tuple[str, ...] | None = None
+    ) -> G1ReferenceFrames:
+        """Read reference rows, optionally computing kinematics only for selected bodies."""
         index, valid = self._index(rank, frame)
         p, quat, v, w, q, qd = unpack(self._rows(index))
         rotation = quat_wxyz_to_matrix(quat)
         if self.body_table is None:
             bp, br, bv, bw = self.kin.forward_with_velocity(
-                p, rotation, q, v, w, qd, self.body_names
+                p, rotation, q, v, w, qd, self.body_names if bodies is None else bodies
             )
         else:
             rows = self.bank_rows(index)
-            bp, br, bv, bw = (part[rows] for part in self.body_table)
+            if bodies is None:
+                bp, br, bv, bw = (part[rows] for part in self.body_table)
+            else:
+                indices = self.body_index(bodies)
+                bp, br, bv, bw = (
+                    part[rows[..., None], indices] for part in self.body_table
+                )
         return G1ReferenceFrames(p, rotation, v, w, q, qd, bp, br, bv, bw, valid)
 
     def body_index(self, names: list[str] | tuple[str, ...]) -> Tensor:
@@ -869,6 +890,42 @@ class G1ReferenceLibrary:
         return feat.flatten(-2)
 
 
+def gaussian_tracking(error_sq: Tensor, std: float, scale: float) -> Tensor:
+    """Torch kernel shared by the native paired term and standalone models."""
+    width = std * scale
+    return torch.exp(-error_sq / (width * width))
+
+
+def _identity(value: Tensor) -> Tensor:
+    return value
+
+
+@dataclass(frozen=True)
+class G1Reward:
+    """A stateless Torch callable with the resolved names of its error inputs."""
+
+    compute: Callable[..., Tensor]
+    inputs: dict[str, str]
+    params: dict[str, float]
+    weight: float
+
+
+def _standalone_rewards(weights, stds, scale):
+    """Offline models have no Isaac Lab config. Keep their original defaults."""
+    penalties = {"action_rate": "action_change", "joint_limit": "joint_limit_excess"}
+    return {
+        name: G1Reward(
+            gaussian_tracking,
+            {"error_sq": f"{name}_error"},
+            {"std": stds[name], "scale": scale},
+            weight,
+        )
+        if name in stds
+        else G1Reward(_identity, {"value": penalties[name]}, {}, weight)
+        for name, weight in weights.items()
+    }
+
+
 class G1MDP:
     """Shared scalar reward/termination equations and noiseless feature views."""
 
@@ -879,10 +936,33 @@ class G1MDP:
         limits: Tensor | None = None,
         reward_kernel_scale: float = 1.0,
         reward_heading_velocity: bool = False,
+        reward_weights: dict[str, float] | None = None,
+        reward_stds: dict[str, float] | None = None,
+        reward_terms: dict[str, G1Reward] | None = None,
+        unsupported_rewards: tuple[str, ...] = (),
     ) -> None:
         self.library = library
         self.reward_kernel_scale = float(reward_kernel_scale)
         self.reward_heading_velocity = bool(reward_heading_velocity)
+        self.reward_stds = dict(REWARD_STDS if reward_stds is None else reward_stds)
+        if self.reward_stds.keys() != REWARD_STDS.keys():
+            raise ValueError(f"Expected the widths of {sorted(REWARD_STDS)}.")
+        self.unsupported_rewards = unsupported_rewards
+        if reward_terms is None:
+            weights = REWARD_WEIGHTS if reward_weights is None else reward_weights
+            if weights.keys() != REWARD_WEIGHTS.keys():
+                raise ValueError("Expected all eight G1 reward components.")
+            reward_terms = _standalone_rewards(
+                weights, self.reward_stds, self.reward_kernel_scale
+            )
+        elif reward_weights is not None:
+            raise ValueError("Configured reward terms already specify their weights.")
+        self.reward_terms = reward_terms
+        # Keep disabled columns for diagnostics and checkpoint metadata.
+        self.reward_weights = dict.fromkeys(REWARD_WEIGHTS, 0.0)
+        self.reward_weights.update(
+            {name: term.weight for name, term in reward_terms.items()}
+        )
         self.kin = library.kin
         self.body_names = library.body_names
         self.default_q = default_q
@@ -894,7 +974,6 @@ class G1MDP:
         middle, half = hard.mean(-1), (hard[:, 1] - hard[:, 0]) * 0.45
         self.soft_lo, self.soft_hi = middle - half, middle + half
         self.noise_width = default_q.new_tensor(OBS_NOISE_WIDTH)
-        self._compiled_measured_reward = None
 
     def proprio(
         self,
@@ -955,16 +1034,6 @@ class G1MDP:
             delta @ ref.body_rot,
         )
 
-    def compile_measured_reward(self) -> None:
-        """``mbrl.compile_eager``: the simulator's reward as one compiled function.
-
-        Only the call with measured ``body_state`` changes: that one runs eagerly
-        in collection, at one batch shape. The model's own reward stays as it is,
-        inside the compiled imagination step.
-        """
-        if self._compiled_measured_reward is None:
-            self._compiled_measured_reward = torch.compile(self._reward, dynamic=False)
-
     def reward(
         self,
         state: Tensor,
@@ -975,6 +1044,7 @@ class G1MDP:
         body_state: tuple[Tensor, Tensor, Tensor, Tensor] | None = None,
         ref: G1ReferenceFrames | None = None,
         contact: tuple[float, Tensor, Tensor] | None = None,
+        include_local_aux: bool = False,
     ) -> tuple[Tensor, dict[str, Tensor]]:
         """Compare physical state with explicit TARGET frame, return dt-scaled terms.
 
@@ -988,23 +1058,6 @@ class G1MDP:
             raise ValueError(
                 "The contact term belongs to the model's reward, not the simulator's."
             )
-        compiled = self._compiled_measured_reward
-        fn = self._reward if body_state is None or compiled is None else compiled
-        if contact is None:
-            return fn(state, action, previous_action, rank, frame, body_state, ref)
-        return fn(state, action, previous_action, rank, frame, body_state, ref, contact)
-
-    def _reward(
-        self,
-        state: Tensor,
-        action: Tensor,
-        previous_action: Tensor,
-        rank: Tensor,
-        frame: Tensor,
-        body_state: tuple[Tensor, Tensor, Tensor, Tensor] | None,
-        ref: G1ReferenceFrames | None,
-        contact: tuple[float, Tensor, Tensor] | None = None,
-    ) -> tuple[Tensor, dict[str, Tensor]]:
         ref = self.library.gather(rank, frame) if ref is None else ref
         bp, br, bv, bw = self.body_states(state) if body_state is None else body_state
         p, quat, _, _, q, _ = unpack(state)
@@ -1019,35 +1072,40 @@ class G1MDP:
             delta = self.heading_offset(rotation, ref)
             target_lin_vel = rotate(delta, target_lin_vel)
             target_ang_vel = rotate(delta, target_ang_vel)
-        k = self.reward_kernel_scale
-        terms = {
-            "body_pos": torch.exp(
-                -(target_pos - bp).square().sum(-1).mean(-1) / (0.3 * k) ** 2
-            ),
-            "body_ori": torch.exp(
-                -rotation_error_sq(target_rot, br).mean(-1) / (0.4 * k) ** 2
-            ),
-            "body_lin_vel": torch.exp(
-                -(target_lin_vel - bv).square().sum(-1).mean(-1) / k**2
-            ),
-            "body_ang_vel": torch.exp(
-                -(target_ang_vel - bw).square().sum(-1).mean(-1) / (3.14 * k) ** 2
-            ),
-            "root_pos": torch.exp(
-                -(ref.root_pos - p).square().sum(-1) / (0.3 * k) ** 2
-            ),
-            "root_ori": torch.exp(
-                -rotation_error_sq(ref.root_rot, rotation) / (0.4 * k) ** 2
-            ),
-            "action_rate": (action - previous_action).square().sum(-1),
-            "joint_limit": (
+        errors = {
+            "body_pos_error": (target_pos - bp).square().sum(-1).mean(-1),
+            "body_ori_error": rotation_error_sq(target_rot, br).mean(-1),
+            "body_lin_vel_error": (target_lin_vel - bv).square().sum(-1).mean(-1),
+            "body_ang_vel_error": (target_ang_vel - bw).square().sum(-1).mean(-1),
+            "root_pos_error": (ref.root_pos - p).square().sum(-1),
+            "root_ori_error": rotation_error_sq(ref.root_rot, rotation),
+            "action_change": (action - previous_action).square().sum(-1),
+            "joint_limit_excess": (
                 torch.relu(q - self.soft_hi) + torch.relu(self.soft_lo - q)
             ).sum(-1),
         }
-        parts = {
-            name: value * REWARD_WEIGHTS[name] * CONTROL_DT
-            for name, value in terms.items()
-        }
+        if self.unsupported_rewards:
+            raise ValueError(
+                f"No differentiable G1 implementation for {self.unsupported_rewards}"
+            )
+        parts = {}
+        for name, term in self.reward_terms.items():
+            inputs = {argument: errors[key] for argument, key in term.inputs.items()}
+            value = term.compute(**inputs, **term.params)
+            if not isinstance(value, Tensor) or value.shape != state.shape[:-1]:
+                raise ValueError(f"G1 reward {name} must return one scalar per state.")
+            if (
+                torch.is_grad_enabled()
+                and not value.requires_grad
+                and any(x.requires_grad for x in inputs.values())
+            ):
+                raise ValueError(
+                    f"G1 reward {name} detached its differentiable inputs."
+                )
+            parts[name] = value * term.weight * CONTROL_DT
+        for name in REWARD_WEIGHTS:
+            if name not in parts:
+                parts[name] = torch.zeros_like(errors["root_pos_error"])
         total = torch.stack(tuple(parts.values()), -1).sum(-1)
         if contact is not None:
             weight, feet, reference = contact
@@ -1057,6 +1115,11 @@ class G1MDP:
                 * CONTROL_DT
             )
             total = total + parts["contact"]
+        if include_local_aux:
+            # Training auxiliary only: unrotated root-relative 14-body MPJPE proxy.
+            disp = (bp - p.unsqueeze(-2)) - (ref.body_pos - ref.root_pos.unsqueeze(-2))
+            local_sq = disp.square().sum(-1).mean(-1)
+            parts["local_aux"] = -torch.log1p(local_sq / 0.06**2) * (0.98 * CONTROL_DT)
         return total, parts
 
     def termination(
@@ -1082,15 +1145,67 @@ class G1MDP:
             1 - torch.sigmoid((er - 0.8) / 0.04)
         )
 
+    @staticmethod
+    def _tilt_rate(rotation: Tensor, omega: Tensor) -> Tensor:
+        # With world angular velocity, dR[:, 2]/dt = omega x R[:, 2].
+        return omega[..., 0] * rotation[..., 1, 2] - omega[..., 1] * rotation[..., 0, 2]
+
     def critic_features(
-        self, state: Tensor, context: Tensor, rank: Tensor, frame: Tensor
+        self,
+        state: Tensor,
+        context: Tensor,
+        rank: Tensor,
+        frame: Tensor,
+        *,
+        failure: bool = False,
+        feet: tuple[int, int] | None = None,
     ) -> Tensor:
         ref = self.library.gather(rank, frame)
-        p, quat, _, _, q, _ = unpack(state)
+        p, quat, v, w, q, _ = unpack(state)
         rotation = quat_wxyz_to_matrix(quat)
-        bp = self.kin(p, rotation, q, self.body_names)[0]
+        bp, br = self.kin(p, rotation, q, self.body_names)
         target, _ = self.reanchor(p, rotation, ref)
         ht = heading(rotation).transpose(-1, -2)
+        extra = ()
+        if failure:
+            # Reference minus state, matching termination before abs. Project
+            # at constant error rate over five control steps (100 ms).
+            z = ref.root_pos[..., 2] - p[..., 2]
+            r = ref.root_rot[..., 2, 2] - rotation[..., 2, 2]
+            dz = ref.root_lin_vel[..., 2] - v[..., 2]
+            dr = self._tilt_rate(ref.root_rot, ref.root_ang_vel) - self._tilt_rate(
+                rotation, w
+            )
+            dt = 5 * CONTROL_DT
+            extra = (
+                torch.stack(
+                    (
+                        z,
+                        r,
+                        z.abs(),
+                        r.abs(),
+                        dz,
+                        dr,
+                        0.25 - (z + dt * dz).abs(),
+                        0.8 - (r + dt * dr).abs(),
+                    ),
+                    -1,
+                ),
+            )
+        if feet is not None:
+            # Lowest surface of the four 5 mm spheres per ankle-roll link.
+            # Minimize analytically over +/- y at each heel and toe.
+            heights = []
+            for index in feet:
+                x, y, z = br[..., index, 2, :].unbind(-1)
+                heel = -0.05 * x - 0.025 * y.abs()
+                toe = 0.12 * x - 0.03 * y.abs()
+                heights.append(
+                    bp[..., index, 2] - 0.005 - 0.03 * z + torch.minimum(heel, toe)
+                )
+            clearance = torch.stack(heights, -1)
+            # Same height response as dynamics foot support, at the current pose.
+            extra += (clearance, torch.sigmoid((0.003 - clearance) * 180.0))
         return torch.cat(
             (
                 invariant_features(state),
@@ -1099,26 +1214,10 @@ class G1MDP:
                 rotate(ht, ref.root_pos - p),
                 matrix_to_rot6d(rotation.transpose(-1, -2) @ ref.root_rot),
                 normalize_context(context),
+                *extra,
             ),
             -1,
         )
-
-
-def _masked_rows_into(dst: Tensor, src: Tensor, rows: Tensor, mask: Tensor) -> None:
-    """``dst[i] = src[rows[i]]`` where ``mask[i]``, other rows untouched. On CUDA the
-    masked Triton gather (only masked rows are read, so only they cross PCIe from a
-    host-mapped ``src``); elsewhere a full gather and a select."""
-    if dst.is_cuda:
-        try:
-            from imitationlab.envs.isaaclab.envs.graph_step.reference_frame import (
-                masked_row_gather_,
-            )
-        except ImportError:  # the pure-Python environment
-            masked_row_gather_ = None
-        if masked_row_gather_ is not None:
-            masked_row_gather_(dst, src, rows, mask)
-            return
-    torch.where(mask.unsqueeze(-1), src[rows], dst, out=dst)
 
 
 def pack_reference_rows(

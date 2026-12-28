@@ -21,9 +21,11 @@ Notable changes to ImitationLab are recorded in this file. The format follows
   run settings from earlier versions do not load.
 - `imitationlab pretrain` reads motion data directly and no longer builds an
   environment.
-- The Isaac Lab environment uses [Isaac Lab 3.1.0](https://github.com/isaac-sim/IsaacLab/releases/tag/v3.1.0),
-  Isaac Sim 6.3, Newton 1.9, MuJoCo Warp 4.1 and Warp 1.20.1. Isaac Sim
-  supplies the OpenCV module.
+- The [standalone simulator](docs/provenance.md) uses Isaac Lab 3.1,
+  Newton 1.10.0.dev0, MuJoCo Warp 4.1 and Warp 1.20.1.
+- The [G1 finishB recipe](experiments/recipes/g1/README.md) adds physical
+  self-collision, bounded leg separation, a Huber dynamics loss, an HL-Gauss
+  critic, mirrored actor weights and selectable policy averages.
 - PyTorch 2.16.0 (CUDA 13.2), TorchRL 0.15.0 and TensorDict 0.16.0.
 - The reference-array `push` tool uploads with `HfApi.upload_folder`, as
   `huggingface_hub` 2 removed `upload_large_folder`.
@@ -36,7 +38,8 @@ Notable changes to ImitationLab are recorded in this file. The format follows
 - The latent and chunked actor-command settings, the causal planner and
   command-publisher contracts, and the reference-selection and prefetch
   qualification tools that depended on the removed environment.
-- The `env.robot_self_collisions` option; self-collision is off.
+- The `env.robot_self_collisions` option. Use `env.self_collision_enabled`
+  to enable physical self-collision.
 
 ## [0.2.0] - 2026-12-04
 

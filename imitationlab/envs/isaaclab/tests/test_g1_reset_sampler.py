@@ -2,25 +2,20 @@
 
 from __future__ import annotations
 
-import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-_PATH = Path(__file__).parent.parent / "contracts/g1_reset_sampling.py"
-_SPEC = importlib.util.spec_from_file_location("g1_reset_sampling", _PATH)
-assert _SPEC is not None and _SPEC.loader is not None
-_MODULE = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(_MODULE)
-G1ResetSampler = _MODULE.G1ResetSampler
-RESET_STATS_KEY = _MODULE.RESET_STATS_KEY
-install_reset_stats_persistence = _MODULE.install_reset_stats_persistence
+from imitationlab.envs.isaaclab.motion.adaptive import (
+    AdaptiveResetSampler,
+    install_reset_stats_persistence,
+)
 
 
 def _sampler(lengths=(120, 55), num_envs=4, discount=0.9, fail_share=0.0):
-    return G1ResetSampler(
+    return AdaptiveResetSampler(
         torch.tensor(lengths),
         num_envs=num_envs,
         discount=discount,
@@ -232,7 +227,7 @@ def test_reset_bookkeeping_writes_equal_scalar_index_writes() -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_reset_bookkeeping_never_waits_for_the_device() -> None:
     device = torch.device("cuda")
-    sampler = G1ResetSampler(
+    sampler = AdaptiveResetSampler(
         torch.tensor([120, 55], device=device), num_envs=4, discount=0.9
     )
     ids = torch.arange(4, device=device)
@@ -289,7 +284,7 @@ def test_previous_bins_stop_at_the_start_of_each_clip() -> None:
     lengths = torch.randint(
         120, 9000, (40,), generator=torch.Generator().manual_seed(1)
     )
-    many = G1ResetSampler(lengths, num_envs=1, fail_share=0.3)
+    many = AdaptiveResetSampler(lengths, num_envs=1, fail_share=0.3)
     first = many.bin_offsets
     assert torch.equal(many.bin_prev[first], first)
     others = torch.ones(many.num_bins, dtype=torch.bool)
@@ -477,7 +472,7 @@ def test_masked_credit_equals_selection_with_failure_statistics(mask) -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_failure_statistics_never_wait_for_the_device() -> None:
     device = torch.device("cuda")
-    sampler = G1ResetSampler(
+    sampler = AdaptiveResetSampler(
         torch.tensor([120, 55], device=device),
         num_envs=4,
         discount=0.9,
@@ -636,7 +631,7 @@ def test_invalid_failure_share_fails_before_sampling(share: float) -> None:
 @pytest.mark.parametrize("lengths", [[], [1], [0, 100], [-2], [1.5, 4.0]])
 def test_invalid_lengths_fail_before_sampling(lengths) -> None:
     with pytest.raises(ValueError):
-        G1ResetSampler(torch.tensor(lengths), num_envs=1)
+        AdaptiveResetSampler(torch.tensor(lengths), num_envs=1)
 
 
 @pytest.mark.parametrize("discount", [0, 1, -1, float("nan")])
@@ -710,3 +705,90 @@ def test_invalid_exclusions_are_refused() -> None:
         _sampler().exclude(torch.tensor([2]))
     with pytest.raises(ValueError, match="no clip would remain"):
         _sampler().exclude(torch.tensor([0, 1]))
+
+
+@pytest.mark.parametrize("share", [0.0, 0.5, 1.0])
+def test_failures_can_credit_an_earlier_bin_in_the_same_motion(share):
+    # Three, one and four bins. First and second bins must clamp within the clip.
+    sampler = AdaptiveResetSampler(
+        torch.tensor([121, 5, 179]),
+        num_envs=3,
+        uniform_bins=True,
+        fail_share=0.4,
+        fail_early_share=share,
+    )
+    sampler.bin_fail.copy_(torch.tensor([0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 2.0]))
+    expected = torch.tensor(
+        [share, 1 - share, 0.0, 1.0, 2.0, 2 * share, 2 * (1 - share), 0.0]
+    )
+    probs = sampler.sampling_probabilities()
+    torch.testing.assert_close(probs, 0.6 / 8 + 0.4 * expected / 6)
+    cdf = probs.double().cumsum(0)
+    # The real graph-capable draw should use the same CDF as inspection.
+    u = cdf - 0.5 * probs.double()
+    rank, _, bins = sampler.sample_masked(
+        u, torch.zeros_like(probs), torch.tensor(True)
+    )
+    torch.testing.assert_close(bins, torch.arange(8))
+    torch.testing.assert_close(rank, torch.tensor([0, 0, 0, 1, 2, 2, 2, 2]))
+
+
+def test_bin_exit_priority_counts_each_traversal_once_and_resumes_in_place():
+    sampler = AdaptiveResetSampler(
+        torch.tensor([151, 51]),
+        num_envs=4,
+        fail_share=0.15,
+        fail_decay=0.996,
+        fail_early_share=0.5,
+        fail_at_bin_exit=True,
+        uniform_bins=True,
+    )
+    rank = torch.tensor([0, 0, 1, 0])
+    start = torch.tensor([99, 99, 49, 106])
+    # The third row drew a singleton final bin but started on frame 49.
+    sampler.begin_episodes(
+        torch.arange(4), rank, start, bins=torch.tensor([1, 1, 5, 2])
+    )
+    done = torch.tensor([True, False, True, True])
+    hard = torch.tensor([True, False, False, False])
+    sampler.accumulate(torch.ones(4))
+    sampler.record_bin_exits(
+        rank, start + 1, torch.tensor([1.2, 0.5, 0.75, 1.0]), done, hard
+    )
+    # A failure and a clean crossing share bin 1. A timeout adds soft credit
+    # to bin 2. These priorities must reach the very next draw.
+    mass = torch.tensor([0, 1, 0.25, 0, 0.125, 0])
+    visits = torch.tensor([0.0, 2, 1, 0, 1, 0])
+    sampler.end_episodes_masked(done, hard)
+    torch.testing.assert_close(sampler.boundary_mass, mass)
+    torch.testing.assert_close(sampler.boundary_visits, visits)
+    assert sampler.boundary_counts.tolist() == [4, 4, 1, 3, 2, 0, 0]
+    weights = torch.tensor([0.625, 0.125, 0, 0, 0.125, 0])
+    torch.testing.assert_close(
+        sampler.sampling_probabilities(), 0.85 / 6 + 0.15 * weights / weights.sum()
+    )
+    snapshot = sampler.state_dict()
+    pointers = {key: getattr(sampler, key).data_ptr() for key in snapshot}
+    sampler.begin_episodes_masked(
+        done, rank, torch.zeros_like(start), sampler.bin_offsets[rank]
+    )
+    sampler.accumulate(torch.ones(4))
+    no_end = torch.zeros_like(done)
+    sampler.record_bin_exits(
+        rank, torch.tensor([1, 101, 1, 1]), torch.zeros(4), no_end, no_end
+    )
+    # A step without exits still ages evidence. An explicit reset never does.
+    sampler.end_episodes(torch.arange(4), no_end)
+    torch.testing.assert_close(
+        sampler.bin_fail, mass * 0.996 / (visits * 0.996).clamp_min(1)
+    )
+    sampler.load_state_dict(snapshot)
+    assert {key: getattr(sampler, key).data_ptr() for key in snapshot} == pointers
+    torch.testing.assert_close(sampler.boundary_mass, mass)
+    assert sampler.boundary_counts[0] == 4
+    endpoint = _sampler(lengths=(151, 51), fail_share=0.15)
+    assert not any(k.startswith("boundary_") for k in endpoint.state_dict())
+    with pytest.raises(ValueError, match="bin exit statistics"):
+        sampler.load_state_dict(endpoint.state_dict())
+    with pytest.raises(ValueError, match="reset_fail_at_bin_exit"):
+        endpoint.load_state_dict(snapshot)

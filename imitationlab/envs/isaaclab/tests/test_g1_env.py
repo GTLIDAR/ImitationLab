@@ -19,8 +19,10 @@ from imitationlab.envs.isaaclab.assets.unitree_g1.config import (  # noqa: E402
 from imitationlab.envs.isaaclab.task_model.g1_kinematics import (  # noqa: E402
     G1_ISAACLAB_JOINT_NAMES,
 )
-from imitationlab.envs.isaaclab.tasks.mdp2.g1 import G1TrackingEnv  # noqa: E402
-from imitationlab.envs.isaaclab.tasks.mdp2.g1.cfg import ImitationG1EnvCfg  # noqa: E402
+from imitationlab.envs.isaaclab.tasks.locomotion.interface import G1Interface  # noqa: E402
+from imitationlab.envs.isaaclab.tasks.locomotion.config.g1.g1_env_cfg import (
+    ImitationG1EnvCfg,
+)  # noqa: E402
 
 
 def _readout_cfg() -> ImitationG1EnvCfg:
@@ -35,7 +37,7 @@ def _readout_cfg() -> ImitationG1EnvCfg:
 
 @pytest.mark.parametrize("encoder", ["", "encoder.pt"])
 def test_public_g1_task_binds_mbrl_to_the_configured_interface(encoder):
-    from imitationlab.envs.isaaclab.tasks.manager_based.imitation.config.g1.agents.mbrl_cfg import (
+    from imitationlab.envs.isaaclab.tasks.locomotion.config.g1.agents.mbrl_cfg import (
         EXPLICIT_TASK,
         LATENT_TASK,
         G1MBRLConfig,
@@ -120,6 +122,67 @@ def test_robot_and_physics_are_the_replica_contract():
         )
 
 
+def test_shoulder_guard_requires_sampled_self_contact_resets():
+    assert not ImitationG1EnvCfg().reset_shoulder_guard
+    cfg = ImitationG1EnvCfg(reset_shoulder_guard=True)
+    with pytest.raises(ValueError, match="self-collision"):
+        cfg.resolve()
+    cfg.self_collision_enabled = True
+    cfg.resolve()
+    assert cfg.task.events.history.params["reset_shoulder_guard"] is True
+    readout = _readout_cfg()
+    readout.self_collision_enabled = True
+    readout.reset_shoulder_guard = True
+    with pytest.raises(ValueError, match="pinned_reset"):
+        readout.resolve()
+
+
+def test_g1_self_collision_override_updates_the_spawned_articulation():
+    cfg = ImitationG1EnvCfg()
+    assert not cfg.self_collision_enabled
+    cfg.self_collision_enabled = True
+    cfg.resolve()
+    (articulation,) = cfg.scene.robot.spawn.articulation_props
+    assert articulation.self_collision_enabled is True
+    articulation.self_collision_enabled = False
+    assert cfg.self_collision_enabled is False
+    with pytest.raises(ValueError, match="boolean"):
+        cfg.self_collision_enabled = "false"
+
+
+@pytest.mark.parametrize("slots", [-1, 1.5, True, 129])
+def test_g1_rejects_invalid_ccd_capacity(slots):
+    cfg = ImitationG1EnvCfg(ccd_slots_per_world=slots)
+    cfg.self_collision_enabled = True
+    with pytest.raises(ValueError, match="ccd_slots_per_world"):
+        cfg.resolve()
+
+
+def test_g1_compact_collision_workspace_requires_guard(monkeypatch):
+    from isaaclab_newton.physics.monitor_cfg import MJWarpOverflowMonitorCfg
+
+    cfg = ImitationG1EnvCfg(ccd_slots_per_world=8)
+    with pytest.raises(ValueError, match="self-collision"):
+        cfg.resolve()
+    cfg = ImitationG1EnvCfg(ccd_slots_per_world=8)
+    cfg.self_collision_enabled = True
+    cfg.resolve()
+    (guard,) = cfg.sim.physics.monitors
+    assert isinstance(guard, MJWarpOverflowMonitorCfg) and guard.action == "raise"
+    d = SimpleNamespace(naccdmax=8192, naconmax=8192, njmax=500, nworld=64)
+    backend = SimpleNamespace(solver=SimpleNamespace(mjw_data=d), monitors=[])
+    env = SimpleNamespace(
+        sim=SimpleNamespace(backend_manager=SimpleNamespace(backend=backend))
+    )
+    with pytest.raises(RuntimeError, match="overflow monitor"):
+        cfg.bind(env)
+    assert d.naccdmax == 8192
+    backend.monitors.append(SimpleNamespace(cfg=guard))
+    monkeypatch.setattr(G1Interface, "__init__", lambda self, env: None)
+    cfg.bind(env)
+    assert (d.naccdmax, d.naconmax, d.njmax) == (512, 8192, 500)
+
+
 def test_the_task_rejects_a_changed_control_rate():
     cfg = ImitationG1EnvCfg()
     cfg.sim.dt = 0.01
@@ -133,9 +196,9 @@ def test_the_task_reads_the_next_reference_prefetch_setting():
     assert cfg.data.resolved_reference_prefetch_mode() == "next"
 
 
-def _state_only_env() -> G1TrackingEnv:
-    env = G1TrackingEnv.__new__(G1TrackingEnv)
-    env.cfg = SimpleNamespace(state_only_observations=True)
+def _state_only_env() -> G1Interface:
+    env = G1Interface.__new__(G1Interface)
+    env.env = SimpleNamespace(cfg=SimpleNamespace(state_only_observations=True))
     return env
 
 
@@ -243,7 +306,7 @@ def test_the_newton_selector_keeps_the_replica_solver_and_rejects_drift():
 
 
 def test_the_agent_uses_the_replica_action_clip_and_persistent_proprio_history():
-    from imitationlab.envs.isaaclab.tasks.manager_based.imitation.config.g1.agents.mbrl_cfg import (
+    from imitationlab.envs.isaaclab.tasks.locomotion.config.g1.agents.mbrl_cfg import (
         G1MBRLConfig,
     )
 
@@ -255,7 +318,7 @@ def test_the_agent_uses_the_replica_action_clip_and_persistent_proprio_history()
 
 
 def test_ppo_reads_the_flat_feature_groups():
-    from imitationlab.envs.isaaclab.tasks.manager_based.imitation.config.g1.agents.ppo_cfg import (
+    from imitationlab.envs.isaaclab.tasks.locomotion.config.g1.agents.ppo_cfg import (
         G1PPOConfig,
     )
 
@@ -270,15 +333,15 @@ def test_ppo_reads_the_flat_feature_groups():
 
 
 def test_a_frozen_encoder_selects_the_latent_rollout_task(monkeypatch):
-    from imitationlab.envs.isaaclab.tasks.manager_based.imitation.config.g1.agents.ppo_cfg import (
+    from imitationlab.envs.isaaclab.tasks.locomotion.config.g1.agents.ppo_cfg import (
         G1PPOConfig,
     )
-    from imitationlab.envs.isaaclab.tasks.manager_based.imitation.config.g1.agents.mbrl_cfg import (
+    from imitationlab.envs.isaaclab.tasks.locomotion.config.g1.agents.mbrl_cfg import (
         G1MBRLConfig,
     )
 
     # The encoder file is read only to pin its hash; the switch is the path.
-    monkeypatch.setattr(ImitationG1EnvCfg, "_bind_skill_encoder", lambda self: None)
+    monkeypatch.setattr(ImitationG1EnvCfg, "_bind_skill_encoder", lambda self: 256)
     cfg = ImitationG1EnvCfg(skill_encoder_path="encoder.pt")
     cfg.resolve()
     assert cfg.data.resolved_reference_prefetch_mode() == "next"
@@ -307,3 +370,36 @@ def test_the_readout_settings_leave_training_alone():
 def test_the_action_term_pins_the_canonical_joint_order():
     """Newton and PhysX enumerate joints differently; the config pins the order."""
     assert list(ImitationG1EnvCfg().target_joint_names) == list(G1_ISAACLAB_JOINT_NAMES)
+
+
+def test_default_rewards_remain_native_warp_and_capturable():
+    from isaaclab_experimental import mdp2
+    from imitationlab.envs.isaaclab.tests.test_mdp2_g1_warp_parity import _compile_task
+
+    cfg = ImitationG1EnvCfg()
+    cfg.resolve()
+    mdp = _compile_task(cfg.task)
+    ops = mdp.ops[mdp2.Phase.REWARDS]
+    assert mdp.is_fully_capturable
+    assert len(ops) == 8
+    assert all(not op.torch_hooks for op in ops)
+    assert all(
+        use.term.warp is not None for use in cfg.task.to_task_cfg().rewards.values()
+    )
+
+
+def test_earlier_failure_resets_require_enabled_failure_sampling():
+    with pytest.raises(ValueError, match="requires reset_fail_share"):
+        ImitationG1EnvCfg(reset_fail_early_share=0.5).resolve()
+    with pytest.raises(ValueError, match="reset_fail_early_share"):
+        ImitationG1EnvCfg(reset_fail_share=0.15, reset_fail_early_share=1.1).resolve()
+    ImitationG1EnvCfg(reset_fail_share=0.15, reset_fail_early_share=0.5).resolve()
+
+
+def test_bin_exit_resets_need_active_failure_sampling_and_live_terminations():
+    with pytest.raises(ValueError, match="requires reset_fail_share"):
+        ImitationG1EnvCfg(reset_fail_at_bin_exit=True).resolve()
+    cfg = ImitationG1EnvCfg(reset_fail_share=0.15, reset_fail_at_bin_exit=True)
+    cfg.task.terminations.reference_finished = None
+    with pytest.raises(ValueError, match="requires reference_finished"):
+        cfg.resolve()

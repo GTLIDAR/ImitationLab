@@ -141,3 +141,16 @@ def test_non_reset_step_returns_obs_buf_without_copy():
     obs_buf = {"policy": {"a": torch.zeros(2, 3)}}
     out = IsaacLabWrapper._output_transform(_FakeWrapper(), _step_tuple(obs_buf, False))
     assert out[0] is obs_buf
+
+
+def test_native_final_observations_use_the_done_mask():
+    from imitationlab.envs.isaaclab.envs.torchrl_adapter import IsaacLabWrapper
+
+    obs = {"policy": torch.zeros(3, 2)}
+    final = {"policy": torch.ones(3, 2)}
+    term = torch.tensor([True, False, False])
+    trunc = torch.tensor([False, False, True])
+    step = (obs, torch.zeros(3), term, trunc, {"log": {}, "final_obs": final})
+    info = IsaacLabWrapper._output_transform(_FakeWrapper(), step)[-1]
+    assert torch.equal(info["final_obs"]["_env_mask"], term | trunc)
+    assert info["final_obs"]["obs"] is final

@@ -17,6 +17,7 @@ from imitationlab.envs.isaaclab.task_model.g1_math import (
     CONTROL_DT,
     OBS_NOISE_WIDTH,
     G1MDP,
+    G1Mirror,
     G1ReferenceLibrary,
     joint_limits,
     normalize_context,
@@ -74,7 +75,7 @@ def test_reference_differentiates_each_clip_without_cross_clip_leakage():
     )
     assert torch.allclose(lib.states[:5, 42], lib.states[:5, 7], atol=1e-5)
     assert torch.allclose(lib.states[:, 12], torch.full((8,), 0.5), atol=1e-5)
-    assert torch.allclose(lib.states[:, 10:12], torch.zeros(8, 2), atol=1e-6, rtol=1e-5)
+    assert torch.allclose(lib.states[:, 10:12], torch.zeros(8, 2), atol=1e-6)
     # End extension clamps the state but records validity independently.
     ref = lib.gather(torch.tensor([1]), torch.tensor([[2, 3, 10]]))
     assert ref.valid.tolist() == [[True, False, False]]
@@ -100,9 +101,7 @@ def test_goal_future_order_reference_heading_and_terminal_velocity():
         torch.tensor([math.cos(theta) * delta_x, -math.sin(theta) * delta_x, 0]),
         atol=1e-7,
     )
-    assert torch.allclose(
-        goal[0, 0, 44], torch.tensor(0.14 * 0.1), atol=1e-6, rtol=1e-5
-    )
+    assert torch.allclose(goal[0, 0, 44], torch.tensor(0.14 * 0.1), atol=1e-6)
 
 
 def test_observation_exact_layout_raw_units_and_relative_orientation():
@@ -120,12 +119,8 @@ def test_observation_exact_layout_raw_units_and_relative_orientation():
     assert prop.shape == (1, 99)
     assert torch.allclose(prop[:, :29], torch.full((1, 29), -0.01), atol=1e-7)
     assert torch.equal(prop[:, 29:58], torch.full((1, 29), 7.0))  # no unused OBS_SCALE
-    assert torch.allclose(
-        prop[0, 58:61], torch.tensor([2.0, -1.0, 3.0]), atol=1e-6, rtol=1e-5
-    )
-    assert torch.allclose(
-        prop[0, 61:64], torch.tensor([0.0, 0.0, -1.0]), atol=1e-6, rtol=1e-5
-    )
+    assert torch.allclose(prop[0, 58:61], torch.tensor([2.0, -1.0, 3.0]), atol=1e-6)
+    assert torch.allclose(prop[0, 61:64], torch.tensor([0.0, 0.0, -1.0]), atol=1e-6)
     assert torch.equal(prop[:, 64:93], action)
     # R_robot^T R_reference: first two columns, interleaved by row.
     assert torch.allclose(
@@ -236,7 +231,7 @@ def test_termination_strict_thresholds_soft_probability_and_clip_end():
     hard = t.mdp.termination(state, rank, frame, hard=True)
     assert hard.tolist() == [False, True, True]
     probability = t.mdp.termination(state[:1], rank[:1], frame[:1])
-    assert torch.allclose(probability, torch.tensor([0.5]), atol=1e-6, rtol=1e-5)
+    assert torch.allclose(probability, torch.tensor([0.5]), atol=1e-6)
     # Clip end is separate from physical termination.
     end = lib.ref_state(rank[:1], torch.tensor([4]))
     assert not t.mdp.termination(end, rank[:1], torch.tensor([4]), hard=True).item()
@@ -264,9 +259,7 @@ def test_context_normalization_and_critic_dimensions():
     xi = torch.cat(
         (torch.tensor([[1.2]]), torch.full((1, 29), 0.01), torch.full((1, 3), 0.05)), -1
     )
-    assert torch.allclose(
-        normalize_context(xi), torch.ones(1, 33), atol=1e-6, rtol=1e-5
-    )
+    assert torch.allclose(normalize_context(xi), torch.ones(1, 33), atol=1e-6)
     rank, frame = torch.tensor([0]), torch.tensor([1])
     state = lib.ref_state(rank, frame)
     value = t.critic_obs(state, xi, rank, frame)
@@ -307,6 +300,33 @@ def test_deployed_policy_uses_recorded_noisy_history_without_redrawing():
     assert torch.equal(first, second)
 
 
+def test_actor_reflection_matches_observations_from_mirrored_motion():
+    lib = bank((45, 45), moving=True)
+    mirror = G1Mirror("cpu")
+    # Exercise all rotation columns and both velocity channels.
+    states = lib.states[:45]
+    offset = torch.arange(45 * 71).reshape(45, 71).sin() * 0.25
+    states += offset
+    states[:, 3:7] = quat_exp(offset[:, 3:6])
+    lib.states[45:] = mirror.state(states)
+    t = task(lib, noise=False)
+    history = states[3:13]
+    action = offset[3:13, :29]
+    context = offset[0, :33]
+    obs = t.policy_obs(
+        torch.stack((history, mirror.state(history))),
+        torch.stack((action, mirror.joints(action))),
+        torch.stack((context, mirror.context(context))),
+        torch.arange(2),
+        torch.tensor([13, 13]),
+    )
+    perm, sign, joint_perm, joint_sign = mirror.actor_reflection()
+    torch.testing.assert_close(obs[0, perm] * sign, obs[1])
+    torch.testing.assert_close(
+        action[:, joint_perm] * joint_sign, mirror.joints(action)
+    )
+
+
 def test_policy_history_uses_each_reference_frame_and_reset_fill():
     lib = bank((20,), moving=True)
     t = task(lib, noise=False)
@@ -325,7 +345,7 @@ def test_policy_history_uses_each_reference_frame_and_reset_fill():
         expected = torch.tensor(
             [math.cos(angle), -math.sin(angle), math.sin(angle), math.cos(angle), 0, 0]
         )
-        assert torch.allclose(prop[0, slot, 93:], expected, atol=1e-6, rtol=1e-5)
+        assert torch.allclose(prop[0, slot, 93:], expected, atol=1e-6)
 
 
 def test_reward_and_soft_termination_have_finite_action_path_gradients():
@@ -680,3 +700,180 @@ def test_shared_reference_frame_matches_independent_live_reads():
     actual, shared = mdp.reward(*reward_args, ref=ref)
     assert torch.equal(actual, expected)
     assert all(torch.equal(parts[k], shared[k]) for k in parts)
+
+
+def _native_task_cfg():
+    pytest.importorskip("isaaclab_experimental.mdp2")
+    from imitationlab.envs.isaaclab.tasks.locomotion.config.g1.g1_env_cfg import (
+        ImitationG1EnvCfg,
+    )
+
+    return ImitationG1EnvCfg()
+
+
+def _configured_model(cfg, **kwargs):
+    cfg.resolve()
+    env = SimpleNamespace(
+        cfg=cfg,
+        g1_library=bank(),
+        g1_default_q=joint_limits("cpu").mean(-1),
+        step_dt=CONTROL_DT,
+    )
+    return G1TrackingTask(env, "cpu", **kwargs)
+
+
+def test_configured_reward_preserves_default_values_and_gradients():
+    cfg = _native_task_cfg()
+    model = _configured_model(cfg)
+    default = task(model.library)
+    rank, frame = torch.zeros(2, dtype=torch.long), torch.tensor([0, 3])
+    state = model.library.ref_state(rank, frame).clone()
+    state[:, 2] += 0.12
+    state[:, 17] -= 0.04
+    state.requires_grad_()
+    action = torch.full((2, 29), 0.03, requires_grad=True)
+    args = (state, action, torch.zeros_like(action), torch.zeros(2, 33), rank, frame)
+    eager, parts = default.reward(*args)
+    compiled = torch.compile(model.reward, backend="eager", fullgraph=True)
+    actual, native = compiled(*args)
+    torch.testing.assert_close(actual, eager, atol=0, rtol=0)
+    torch.testing.assert_close(native, parts, atol=0, rtol=0)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual.sum(), (state, action)),
+        torch.autograd.grad(eager.sum(), (state, action)),
+        atol=0,
+        rtol=0,
+    )
+    for name, reward in cfg.task.to_task_cfg().rewards.items():
+        assert model.mdp.reward_terms[name].compute is reward.term.torch.compute
+
+
+def _coupled_reward(height, displacement, gain):
+    return -gain * (height + displacement)
+
+
+def test_configured_reward_bptt_through_three_policy_steps():
+    cfg = _native_task_cfg()
+    from isaaclab_experimental import mdp2
+
+    for name in cfg.task.to_task_cfg().rewards:
+        setattr(cfg.task.rewards, name, None)
+    cfg.task.rewards.body_pos = mdp2.Reward(
+        mdp2.Term(torch=_coupled_reward),
+        inputs={
+            "height": mdp2.quantities.root_pos_error,
+            "displacement": mdp2.quantities.action_change,
+        },
+        params={"gain": 2.5},
+        weight=0.4,
+    )
+    model = _configured_model(cfg)
+    rank = torch.tensor([0])
+    state = model.library.ref_state(rank, rank)
+    policy = torch.nn.Linear(1, 29, bias=False)
+    torch.nn.init.constant_(policy.weight, 0.1)
+    previous = torch.zeros(1, 29)
+    actions = []
+    for step in range(3):
+        action = policy(state[:, 2:3])
+        actions.append(action)
+        state = torch.cat(
+            (state[:, :2], state[:, 2:3] + action[:, :1], state[:, 3:]), -1
+        )
+        args = (state, action, previous, torch.zeros(1, 33), rank, rank + step)
+        previous = action
+    total, _ = model.reward_and_termination(*args)
+    _, parts = model.reward(*args)
+    expected = (
+        -2.5
+        * ((state[:, 2] - 0.8).square() + (actions[-1] - actions[-2]).square().sum(-1))
+        * 0.4
+        * CONTROL_DT
+    )
+    torch.testing.assert_close(total, expected)
+    assert torch.equal(parts["body_pos"], total)
+    assert all(not tensor.any() for name, tensor in parts.items() if name != "body_pos")
+    assert model.describe()["reward_terms"]["body_pos"] == 0.4
+    assert model.describe()["reward_terms"]["action_rate"] == 0
+    gradients = torch.autograd.grad(
+        total.sum(), (policy.weight, actions[0]), retain_graph=True
+    )
+    reference = torch.autograd.grad(expected.sum(), (policy.weight, actions[0]))
+    torch.testing.assert_close(gradients, reference)
+    assert all(torch.isfinite(g).all() and g.norm() > 0 for g in gradients)
+
+
+@pytest.mark.parametrize("edit", ["selector", "state", "quantity", "warp_only"])
+def test_unsupported_native_reward_does_not_silently_fall_back(edit):
+    cfg = _native_task_cfg()
+    from dataclasses import replace
+    from isaaclab_experimental import mdp2
+
+    use = cfg.task.rewards.body_pos
+    if edit == "selector":
+        use.inputs["error_sq"] = mdp2.Entity("robot").joint_pos
+    elif edit == "state":
+        use.term = replace(use.term, state={"memory": mdp2.State()})
+    elif edit == "quantity":
+        cfg.task.quantities.body_pos_error.params["column"] = 1
+    else:
+        use.term = replace(use.term, torch=None)
+    with pytest.raises(ValueError, match="body_pos"):
+        _configured_model(cfg)
+
+
+@pytest.mark.parametrize("fix", [False, True])
+def test_configured_reward_retains_imagined_contact_delta(fix):
+    cfg = _native_task_cfg()
+    cfg.task.rewards.action_rate = None
+    model = _configured_model(cfg, contact_reward=0.7, ref_contact_fix=fix)
+    rank = torch.tensor([0])
+    state = model.library.ref_state(rank, rank).clone().requires_grad_()
+    action = torch.zeros(1, 29)
+    args = (state, action, action, torch.zeros(1, 33), rank, rank)
+    base, _ = model.reward(*args)
+    total, _ = model.reward_and_termination(*args)
+    _, parts = model.mdp.reward(
+        state, action, action, rank, rank + 1, contact=model._contact(rank, rank + 1)
+    )
+    torch.testing.assert_close(total, base + parts["contact"])
+    assert not parts["action_rate"].any()
+    assert torch.isfinite(torch.autograd.grad(total.sum(), state)[0]).all()
+
+
+def test_configured_reward_rejects_detached_torch_hook():
+    cfg = _native_task_cfg()
+    from isaaclab_experimental import mdp2
+
+    cfg.task.rewards.root_pos = mdp2.Reward(
+        mdp2.Term(torch=lambda error: error.detach()),
+        inputs={"error": mdp2.quantities.root_pos_error},
+    )
+    model = _configured_model(cfg)
+    rank = torch.tensor([0])
+    state = model.library.ref_state(rank, rank).clone().requires_grad_()
+    action = torch.zeros(1, 29)
+    with pytest.raises(ValueError, match="root_pos detached"):
+        model.reward(state, action, action, torch.zeros(1, 33), rank, rank)
+
+
+@pytest.mark.parametrize("disabled", ["field", "term", "all"])
+def test_native_disabled_tracking_failure_bootstraps(disabled):
+    cfg = _native_task_cfg()
+    if disabled == "field":
+        cfg.task.terminations.tracking_failed = None
+    elif disabled == "term":
+        cfg.task.terminations.tracking_failed.params["enabled"] = False
+    else:
+        cfg.terminations_enabled = False
+    cfg.task.rewards.body_pos.params["scale"] = 2.0
+    cfg.task.quantities.tracking_errors.params["heading_velocity"] = True
+    model = _configured_model(cfg)
+    rank = torch.zeros(1, dtype=torch.long)
+    state = model.library.ref_state(rank, rank).clone()
+    state[:, 2] += 1
+    assert model.mdp.reward_heading_velocity
+    assert model.mdp.reward_terms["body_pos"].params["scale"] == 2.0
+    assert model.mdp.termination(state, rank, rank, hard=True).all()
+    for hard in (True, False):
+        assert not model.termination(state, None, rank, rank, hard).any()

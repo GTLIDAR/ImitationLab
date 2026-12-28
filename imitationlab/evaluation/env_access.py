@@ -68,16 +68,15 @@ def _is_g1_env(env: object) -> bool:
 
 
 def unwrap_imitation_env(env: object) -> Any:
-    """Return the G1 env inside ``env`` or raise ``TypeError``.
-
-    TorchRL and Gym wrappers forward attributes, so the innermost match is
-    the env itself.
-    """
+    """Find the bound G1 interface under Gym or TorchRL wrappers."""
     found = None
     current = env
     visited: set[int] = set()
     while current is not None and id(current) not in visited:
         visited.add(id(current))
+        interface = getattr(current, "imitation_interface", None)
+        if _is_g1_env(interface):
+            return interface
         if _is_g1_env(current):
             found = current
         for name in ("base_env", "_env", "env", "unwrapped"):

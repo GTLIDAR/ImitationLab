@@ -382,6 +382,7 @@ def test_a_non_finite_dynamics_step_is_skipped_and_counted(
         agent.config.mbrl.dynamics_batches_per_iter,
         0.0,
         0.0,
+        *([0.0] * (len(DEVICE_COUNTS) - 3)),
     ]
 
 
@@ -404,12 +405,14 @@ def test_a_non_finite_actor_step_is_skipped_and_counted(device: str, opt: str) -
         )
         == before
     )
-    assert agent._device_counts.tolist() == [0.0, 1.0, 0.0]
+    assert agent._device_counts.tolist() == [0.0, 1.0] + [0.0] * (
+        len(DEVICE_COUNTS) - 2
+    )
 
 
 def test_a_log_row_reports_the_counts_and_clears_them() -> None:
     agent = collected(**ON)
-    agent._device_counts += torch.tensor([2.0, 1.0, 0.0])
+    agent._device_counts[:3] += torch.tensor([2.0, 1.0, 0.0])
     row = agent._flush(defaultdict(list), defaultdict(list), 0.1)
     assert (
         row["dynamics/nonfinite"],
@@ -487,7 +490,7 @@ def test_device_starts_are_valid_and_inside_the_ring() -> None:
     assert agent.task.valid_imagination_start(
         rp.rank[slot, env], rp.frame[slot, env], 8
     ).all()
-    assert agent._device_counts.tolist() == [0.0, 0.0, 0.0]
+    assert agent._device_counts.tolist() == [0.0] * len(DEVICE_COUNTS)
 
 
 def test_device_starts_follow_the_rejection_sampler() -> None:

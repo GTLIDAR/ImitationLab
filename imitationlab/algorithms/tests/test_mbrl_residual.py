@@ -135,7 +135,10 @@ def test_the_executed_action_is_the_actor_output_plus_the_setpoint() -> None:
         agent.actor.net[-1].weight.normal_(0, 0.05)
     obs, stats = collected(agent, 44)
     rows = agent.task.read_obs(obs["state"])
-    feat = agent._policy_features(rows)  # the step's own noise draw, keyed to its row
+    # Collection uses the same persistent sensor history as deployment.
+    feat = agent.task.policy_obs_from_env(
+        *(obs[group][key] for group, key in agent.task.policy_in_keys)
+    )
     agent._collect_step(obs, stats)
     mean = agent.actor(feat) + expected_setpoint(
         agent, rows["rank"], rows["frame"]

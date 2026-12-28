@@ -6,8 +6,7 @@
 import argparse
 import sys
 
-from isaaclab.app import AppLauncher
-from imitationlab.runners.launch_compat import add_launcher_args
+from imitationlab.runners.launch_compat import add_launcher_args, launch_task
 
 parser = argparse.ArgumentParser(
     description="Compare a policy-controlled robot against expert reference replay."
@@ -29,12 +28,6 @@ parser.add_argument(
     type=float,
     default=None,
     help="Optional rollout/video duration in seconds; converted to env steps after env creation.",
-)
-parser.add_argument(
-    "--disable-fabric",
-    action="store_true",
-    default=False,
-    help="Disable fabric and use USD I/O operations.",
 )
 parser.add_argument("--task", type=str, default=None, help="Name of the task.")
 parser.add_argument(
@@ -177,8 +170,6 @@ add_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
 
 sys.argv = [sys.argv[0]] + hydra_args
-app_launcher = AppLauncher(args_cli)
-simulation_app = app_launcher.app
 
 import os
 import random
@@ -647,7 +638,9 @@ def main(
             video_interval=0,
         )
 
+    simulation_context.enter_context(launch_task(env_cfg, args_cli))
     env = gym.make(args_cli.task, cfg=env_cfg)
+    sim = env.unwrapped.sim
 
     if isinstance(env.unwrapped, DirectMARLEnv):
         raise NotImplementedError("DirectMARLEnv is not supported for policy playback.")
@@ -861,7 +854,7 @@ def main(
             base_env.video_recorders = [item_video_recorder]
 
         timestep = 0
-        while simulation_app.is_running():
+        while sim.is_running():
             start_time = time.time()
             with (
                 torch.inference_mode(),
@@ -980,21 +973,7 @@ def main(
 
 
 if __name__ == "__main__":
-    # Print and flush BEFORE `simulation_app.close()`, and carry a real exit
-    # code. Kit's close() terminates the process itself, discarding any pending
-    # traceback and returning 0, so a render that died during env construction
-    # was indistinguishable from one that wrote every video -- it just silently
-    # produced no MP4. Same fix as `evaluate_checkpoint.py`.
-    _exit_code = 0
-    try:
-        main()
-    except BaseException:
-        import traceback as _traceback
+    from contextlib import ExitStack
 
-        _traceback.print_exc(file=sys.stderr)
-        sys.stderr.flush()
-        sys.stdout.flush()
-        _exit_code = 1
-    finally:
-        simulation_app.close()
-    sys.exit(_exit_code)
+    with ExitStack() as simulation_context:
+        main()

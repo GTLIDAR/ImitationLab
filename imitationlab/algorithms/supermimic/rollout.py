@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import torch
 from torch import Tensor
 
@@ -64,7 +66,17 @@ class ImaginedRollouts:
         frame: Tensor,
         eps: Tensor,
         detach_action: bool,
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        *,
+        defer_tracking: bool = False,
+        actor=None,
+    ) -> tuple[
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor | tuple[Tensor, Tensor] | None,
+        Tensor | None,
+        Tensor,
+    ]:
         """One imagined control step: act, predict, score, extend the history.
 
         ``eps`` (B, A) is the pre-scaled action noise (zeros for the
@@ -74,18 +86,74 @@ class ImaginedRollouts:
         """
         t, mbrl = self.task, self.config.mbrl
         obs = t.policy_obs_from_parts(prop, state, rank, frame)
-        mu = self._act(self.actor, obs, mbrl.bf16)
+        mu = self._act(self.actor if actor is None else actor, obs, mbrl.bf16)
         action = mu + eps
         if detach_action:
             action = action.detach()
         inc = self.dynamics(t.dynamics_input(state, action, ctx), bf16=mbrl.bf16)
         nxt = self._next_state(state, inc)
-        r, d = t.reward_and_termination(nxt, action, prev_action, ctx, rank, frame)
-        new_prop = task_proprio(
-            t, nxt, action, ctx, rank, frame + 1, getattr(t, "sensor_noise", True)
-        )
+        if defer_tracking:
+            r = d = None
+        elif mbrl.actor_local_aux_weight > 0:
+            r, d = t.actor_tracking_aux(nxt, action, prev_action, ctx, rank, frame)
+        else:
+            r, d = t.reward_and_termination(nxt, action, prev_action, ctx, rank, frame)
+        noise = getattr(t, "imagine_sensor_noise", getattr(t, "sensor_noise", True))
+        new_prop = task_proprio(t, nxt, action, ctx, rank, frame + 1, noise)
         prop = torch.cat((prop[:, 1:], new_prop.unsqueeze(1)), 1)
         return action, mu, nxt, r, d, prop
+
+    def _tracking_steps(
+        self, advance, state, prop, prev_action, ctx, rank, frame, eps, horizon, steps
+    ):
+        """Only state and noisy history recur. Score each block in time-major
+        order, then feed the ordinary return loop one transition at a time.
+        """
+        score = getattr(self, "_tracking_score", None)
+        if score is None:
+            score = self.task.actor_tracking_aux
+            if self.config.mbrl.compile:
+                score = torch.compile(score, dynamic=False)
+            self._tracking_score = score
+
+        ranks = rank.repeat(steps)
+        contexts = ctx.repeat(steps, 1)
+        frames = frame + torch.arange(horizon, device=frame.device)[:, None]
+        for cursors in frames.split(steps):
+            first = prev_action
+            block = []
+            for cursor in cursors.unbind():
+                action, mu, state, _, _, prop = advance(
+                    state,
+                    prop,
+                    prev_action,
+                    ctx,
+                    rank,
+                    cursor,
+                    eps,
+                    False,
+                    defer_tracking=True,
+                )
+                block.append((action, mu, state, prop))
+                prev_action = action
+
+            actions, _, states, _ = zip(*block, strict=True)
+            (reward, aux), done = score(
+                torch.cat(states),
+                torch.cat(actions),
+                torch.cat((first, *actions[:-1])),
+                contexts,
+                ranks,
+                cursors.flatten(),
+            )
+            for (action, mu, nxt, hist), r, a, d in zip(
+                block,
+                reward.chunk(steps),
+                aux.chunk(steps),
+                done.chunk(steps),
+                strict=True,
+            ):
+                yield action, mu, nxt, (r, a), d, hist
 
     def _step_fn(self):
         fn = getattr(self, "_compiled_step", None)
@@ -155,10 +223,39 @@ class ImaginedRollouts:
             valid, env, chosen[:, 1]
         )
 
+    def _risk_starts(self, order, tau, env, invalid, batch):
+        """Keep the uniform prefix. Promote near misses from unused proposals."""
+        rp = self.replay
+        assert rp is not None
+        keep = batch - int(batch * self.config.mbrl.replay_risk_share)
+        pool = order[keep:]
+        row, col = tau[pool], env[pool]
+        head = rp.steps if rp.steps_t is None else rp.steps_t
+        # A recent row may point past the write head. Read a safe slot even
+        # during initial fill, and never promote across an episode boundary.
+        available = row + 8 < head
+        now = rp._slot(row)
+        later = rp._slot(torch.where(available, row + 8, row))
+        same = rp.episode_step[later, col] == rp.episode_step[now, col] + 8
+        risk = self.task.termination_risk(
+            rp.state[later, col].unsqueeze(1), rp.rank[later, col], rp.frame[later, col]
+        ).squeeze(1)
+        promote = available & same & ~invalid[pool] & (risk > 0.5)
+        # Stable ties preserve proposal order and keep all invalids last.
+        pick = torch.sort((~promote).byte(), stable=True).indices[: batch - keep]
+        # Read these at the usual metric flush. A reorder within the tail
+        # is not an insertion if the original proposal was already drawn.
+        self._device_counts[DEVICE_COUNTS.index("imagine/risk_draws")] += batch
+        self._device_counts[DEVICE_COUNTS.index("imagine/risk_hits")] += promote.sum()
+        self._device_counts[DEVICE_COUNTS.index("imagine/risk_inserts")] += (
+            pick >= batch - keep
+        ).sum()
+        return torch.cat((order[:keep], pool[pick]))
+
     def _device_starts(
         self, batch: int, horizon: int, generator: torch.Generator | None
     ) -> tuple[Tensor, Tensor]:
-        """``mbrl.no_sync``: uniform valid starts with no host read. Of 2 * ``batch``
+        """``mbrl.no_sync``: valid starts with no host read. By default, of 2 * ``batch``
         uniform candidates, the first ``batch`` valid ones stay, which a stable sort
         finds. Their distribution is that of ``_filter_imagination_starts``, but the
         random stream differs. An invalid candidate survives only when fewer than
@@ -179,7 +276,11 @@ class ImaginedRollouts:
         invalid = ~self.task.valid_imagination_start(
             rp.rank[slot, env], rp.frame[slot, env], horizon
         )
-        idx = torch.sort(invalid.to(torch.uint8), stable=True).indices[:batch]
+        order = torch.sort(invalid.to(torch.uint8), stable=True).indices
+        if getattr(self.config.mbrl, "replay_risk_share", 0.0):
+            idx = self._risk_starts(order, tau, env, invalid, batch)
+        else:
+            idx = order[:batch]
         self._device_counts[DEVICE_COUNTS.index("imagine/invalid_starts")] += invalid[
             idx
         ].sum()
@@ -220,7 +321,7 @@ class ImaginedRollouts:
                 )
         start = self.replay.history(tau, env, h)
         ctx, rank, frame = start["context"], start["rank"], start["frame"]
-        noise = getattr(t, "sensor_noise", True)
+        noise = getattr(t, "imagine_sensor_noise", getattr(t, "sensor_noise", True))
         prop = history_proprio(t, start, noise)
         prev_action = start["hist_actions"][:, -1]
         state = start["hist_states"][:, -1]
@@ -257,7 +358,8 @@ class ImaginedRollouts:
         mbrl = self.config.mbrl
         t = self.task
         assert self.replay is not None
-        H = int(horizon or mbrl.horizon)
+        train_horizon = self._imagination_horizon()
+        H = int(horizon or train_horizon)
         est = estimator or (mbrl.actor_estimator if grad else "pathwise")
         if est not in ("pathwise", "reparam", "score_function"):
             msg = f"unknown estimator {est!r}"
@@ -288,14 +390,24 @@ class ImaginedRollouts:
                 x.detach().contiguous().requires_grad_(True)
                 for x in (state, prop, prev_action)
             )
+        step_fn = self._step_fn()
+        if grad and est == "pathwise" and getattr(mbrl, "actor_parity", False):
+            actor = self._parity.rollout()
+            step_fn = partial(step_fn, actor=actor)
         zero_eps = torch.zeros(batch, t.action_dim, device=self.device)
         alive = torch.ones(batch, device=self.device)
         ret = torch.zeros(batch, device=self.device)
         states, rewards, dones, cont = [state], [], [], []
         actions, mus, alives = [], [], []
-        step_fn = self._step_fn()
         actor_h = mbrl.actor_horizon if 0 < mbrl.actor_horizon < H else H
         actor_objective = None
+        steps = getattr(mbrl, "tracking_batch_steps", 1)
+        tracking = None
+        # Shorter or stochastic diagnostic rollouts retain the native step.
+        if steps > 1 and grad and est == "pathwise" and H == train_horizon:
+            tracking = self._tracking_steps(
+                step_fn, state, prop, prev_action, ctx, rank, frame, zero_eps, H, steps
+            )
         for step in range(H):
             if est == "pathwise":
                 eps = zero_eps
@@ -304,9 +416,12 @@ class ImaginedRollouts:
                     batch, t.action_dim, device=self.device, generator=generator
                 )
             alives.append(alive)
-            action, mu, nxt, r, d, prop = step_fn(
-                state, prop, prev_action, ctx, rank, frame, eps, sf
-            )
+            if tracking is None:
+                action, mu, nxt, r, d, prop = step_fn(
+                    state, prop, prev_action, ctx, rank, frame, eps, sf
+                )
+            else:
+                action, mu, nxt, r, d, prop = next(tracking)
             self._submit_device_work()
             actions.append(action)
             mus.append(mu)
@@ -319,7 +434,14 @@ class ImaginedRollouts:
                 d = d.detach() * 0
             elif not mbrl.termination_gradient:
                 d = d.detach()  # ablation: the cut stays, the gradient does not
-            ret = ret + (mbrl.gamma**step) * alive * r
+            if mbrl.actor_local_aux_weight > 0:
+                r, local_aux = r
+                r_actor = r + local_aux * mbrl.actor_local_aux_weight
+                ret = ret + (mbrl.gamma**step) * alive * r_actor
+                if mbrl.critic_local_aux:
+                    r = r_actor
+            else:
+                ret = ret + (mbrl.gamma**step) * alive * r
             alive = alive * (1 - d) * (1 - end)
             states.append(nxt)
             rewards.append(r)
@@ -357,7 +479,8 @@ class ImaginedRollouts:
             v_last = self.critic(
                 self._critic_obs_fn()(state, ctx, rank, frame), bf16=mbrl.bf16
             )
-            objective = ret + (mbrl.gamma**H) * alive * v_last
+            boot_objective = (mbrl.gamma**H) * alive * v_last
+            objective = ret + boot_objective
         else:
             objective = ret
         if actor_objective is not None:
@@ -377,6 +500,36 @@ class ImaginedRollouts:
             "rank": rank,
             "frame0": frame0,
         }
+        if mbrl.critic_bootstrap and actor_objective is None:
+            out["imm_objective"] = ret
+            out["boot_objective"] = boot_objective
+        if (
+            grad
+            and est == "pathwise"
+            and (mbrl.actor_drift_weight or self._leg_clearance is not None)
+        ):
+            # Only change the actor loss. Critic targets and logged reward use
+            # the original rollout, including the original termination signal.
+            alive_before = out["alives"][:, :actor_h]
+            penalty = 0.0
+            if mbrl.actor_drift_weight:
+                drift = t.root_drift(
+                    out["states"][:, : actor_h + 1],
+                    rank,
+                    frame0,
+                    mode=mbrl.actor_drift_mode,
+                )
+                mask = (alive_before * out["cont"][:, :actor_h]).detach()
+                penalty = mbrl.actor_drift_weight * (mask * drift).mean(1)
+            if self._leg_clearance is not None:
+                cost = self._leg_clearance(out["states"][:, 1 : actor_h + 1])
+                disc = mbrl.gamma ** torch.arange(
+                    actor_h, device=cost.device, dtype=cost.dtype
+                )
+                penalty = penalty + (cost * alive_before * disc).sum(1)
+            out["objective"] = objective - penalty
+            if "imm_objective" in out:
+                out["imm_objective"] = ret - penalty
         if sf and grad:
             with torch.no_grad():
                 values = (

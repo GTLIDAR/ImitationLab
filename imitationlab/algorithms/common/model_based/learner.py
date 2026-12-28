@@ -52,6 +52,7 @@ from imitationlab.algorithms.common.model_based.muon import (
 from imitationlab.algorithms.common.model_based.networks import (
     Critic,
     DynamicsModel,
+    HistogramCritic,
     RunningNorm,
     build_actor,
 )
@@ -88,6 +89,12 @@ from imitationlab.algorithms.common.model_based.metrics import DEVICE_COUNTS
 
 ARCH_TAG = "mbrl-v1"
 RESUME_MATCH: dict[str, Any] = {
+    "short_horizon_iters": 0,
+    "actor_ema_extra": [],
+    "actor_mirror_symmetry": False,
+    "dynamics_drive_error": False,
+    "dynamics_foot_support": False,
+    "critic_hl_gauss": False,
     "actor_ema": 0.0,
     "fused_adam": False,
     "actor_opt": "adam",
@@ -178,6 +185,18 @@ def _read_scalars(values: dict[str, Any]) -> dict[str, float]:
     return {k: read[k] if k in read else float(v) for k, v in values.items()}
 
 
+def _rollout_loss(z: Tensor, delta: float) -> Tensor:
+    """Per-transition normalized error with MSE curvature near zero."""
+    if not delta:
+        return z.square().mean(-1)
+    return (
+        nn.functional.huber_loss(
+            z, torch.zeros_like(z), delta=delta, reduction="none"
+        ).mean(-1)
+        * 2.0
+    )
+
+
 def _network_to(module: nn.Module, device: torch.device | str) -> nn.Module:
     # MPS cannot transfer the float64 RunningNorm sample counter. Its integer
     # count remains exact across long runs and loads older floating counters.
@@ -217,13 +236,33 @@ class ModelBasedPolicy(nn.Module):
         return action
 
 
+def average_state_dict(
+    data: dict[str, Any], ema_key: str | None = None
+) -> dict[str, Any]:
+    """The policy weights in the checkpoint payload ``data``: the deployed policy, or
+    with ``ema_key`` the ``mbrl.actor_ema_extra`` average of that decay ("0.999")."""
+    if ema_key is None:
+        return data["policy_state_dict"]
+    extra = data.get("extra_policy_state_dicts") or {}
+    if ema_key not in extra:
+        msg = f"the checkpoint holds no average {ema_key!r}; mbrl.actor_ema_extra saved {sorted(extra)}."
+        raise KeyError(msg)
+    return extra[ema_key]
+
+
 def deployed_policy(
-    env: Any, data: dict[str, Any], device: torch.device | str
+    env: Any,
+    data: dict[str, Any],
+    device: torch.device | str,
+    *,
+    ema_key: str | None = None,
 ) -> TensorDictModule:
     """The policy ``MBRL.load_policy`` deploys from the checkpoint payload ``data``,
     built without an agent: the task of ``policy_meta["task_model"]`` on ``env`` with
     the checkpoint's sensor noise, the checkpoint's actor shape, bf16 and residual, and
     ``policy_state_dict`` loaded strictly. The interface checks are ``load_policy``'s.
+    ``ema_key`` loads an ``mbrl.actor_ema_extra`` average in its place
+    (``average_state_dict``).
 
     ``mbrl.eprobe_share``'s worker acts with it, so a sweep runs the policy path that an
     evaluator scores (the policy average, deterministic, the residual setpoint). A
@@ -263,6 +302,9 @@ def deployed_policy(
             shape["actor_activation"],
             goal_dim=shape.get("actor_goal_dim"),
             latent_dim=int(shape.get("actor_latent_dim") or 32),
+            align_dims=bool(
+                (data.get("dynamics_config") or {}).get("actor_mirror_symmetry", False)
+            ),
         ),
         device,
     )
@@ -276,7 +318,7 @@ def deployed_policy(
         in_keys=list(task.policy_in_keys),
         out_keys=["action"],
     )
-    policy.load_state_dict(data["policy_state_dict"], strict=True)
+    policy.load_state_dict(average_state_dict(data, ema_key), strict=True)
     policy.eval()
     return policy
 
@@ -292,6 +334,8 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
     _unpublished_ends: Tensor | None = None
     _checkpoint_writer: CheckpointWriter | None = None
     _graphs: dict[str, GraphedUpdate] | None = None
+    _has_split_gradients: bool = False
+    _leg_clearance: Callable[[Tensor], Tensor] | None = None
     _residual: bool = False
     _structured: bool = False
     _mirror_rows: int = 0
@@ -328,6 +372,15 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
             mbrl.task_model, env, device, sensor_noise=mbrl.sensor_noise, **task_kwargs
         )
         validate_options(config, self.task)
+        if mbrl.leg_clearance_weight:
+            cost = self.task.build_leg_clearance(  # type: ignore[attr-defined]
+                mbrl.leg_clearance_weight, mbrl.leg_clearance_margin
+            )
+            self._leg_clearance = (
+                torch.compile(cost, fullgraph=True, dynamic=False)
+                if mbrl.compile
+                else cost
+            )
         if mbrl.goal_table or mbrl.reference_body_table:
             self.task.build_reference_tables(
                 goal=mbrl.goal_table, bodies=mbrl.reference_body_table
@@ -335,6 +388,10 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
         self._residual = bool(mbrl.actor_residual)
         if self._residual:
             self.task.bind_reference_setpoint()  # type: ignore[attr-defined]
+        if mbrl.dynamics_drive_error:
+            self.task.bind_drive_error(foot_support=mbrl.dynamics_foot_support)  # type: ignore[attr-defined]
+        if mbrl.dynamics_fused_feet:
+            self.task.bind_fused_feet()  # type: ignore[attr-defined]
         self._structured = bool(mbrl.dynamics_structured)
         if self._structured:
             self.task.bind_structured()  # type: ignore[attr-defined]
@@ -395,21 +452,53 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
                 actor_goal_dim=int(t.policy_goal_dim),
             )
         self.actor = self._build_actor(actor_shape(self._actor_meta))
+        self.paired = None
+        if mbrl.actor_mirror_symmetry:
+            from .paired import Paired
+
+            mirror = t.bind_mirror()  # type: ignore[attr-defined]
+            self.paired = Paired(self.actor, mirror.actor_reflection())
+            self.log.info("Using paired G1 actor gradients")
+            if getattr(mbrl, "actor_parity", False):
+                from .parity import Parity
+
+                self._parity = Parity(
+                    self.actor, self.paired, compile_pack=mbrl.compile
+                )
+        critic_cls = HistogramCritic if mbrl.critic_hl_gauss else Critic
         self.critic = _network_to(
-            Critic(t.critic_obs_dim, mbrl.critic_hidden, mbrl.critic_activation),
+            critic_cls(t.critic_obs_dim, mbrl.critic_hidden, mbrl.critic_activation),
             self.device,
         )
         self.policy_net = ModelBasedPolicy(t, self.actor, mbrl.bf16, self._residual)
         if mbrl.actor_ema > 0:
-            self.actor_avg = ActorAverage(self.actor, mbrl.actor_ema)
-            self.policy_avg = TensorDictModule(
-                ModelBasedPolicy(t, self.actor_avg.module, mbrl.bf16, self._residual),
-                in_keys=list(t.policy_in_keys),
-                out_keys=["action"],
-            )
+            self.actor_avg, self.policy_avg = self._build_average(mbrl.actor_ema)
+        self._extra_avgs = {
+            str(float(decay)): self._build_average(decay)
+            for decay in mbrl.actor_ema_extra
+        }
         return TensorDictModule(
             self.policy_net, in_keys=list(t.policy_in_keys), out_keys=["action"]
         )
+
+    def _build_average(self, decay: float) -> tuple[ActorAverage, TensorDictModule]:
+        """An average of the live actor, and the policy that deploys it."""
+        t, mbrl = self.task, self.config.mbrl
+        avg = ActorAverage(self.actor, decay)
+        policy = ModelBasedPolicy(
+            t,
+            avg.module,
+            mbrl.bf16,
+            self._residual,
+        )
+        return avg, TensorDictModule(
+            policy, in_keys=list(t.policy_in_keys), out_keys=["action"]
+        )
+
+    def _averages(self) -> list[ActorAverage]:
+        """``mbrl.actor_ema``'s average, then those of ``mbrl.actor_ema_extra``."""
+        primary = [] if self.actor_avg is None else [self.actor_avg]
+        return primary + [avg for avg, _ in self._extra_avgs.values()]
 
     def _build_actor(self, shape: dict[str, Any]) -> nn.Module:
         """An actor of ``shape`` (``actor_shape``) on this task's observation and action."""
@@ -424,6 +513,7 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
                 shape["actor_activation"],
                 goal_dim=shape.get("actor_goal_dim"),
                 latent_dim=int(shape.get("actor_latent_dim") or 32),
+                align_dims=self.config.mbrl.actor_mirror_symmetry,
             ),
             self.device,
         )
@@ -436,6 +526,7 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
                 t.increment_dim,
                 mbrl.dynamics_hidden,
                 structured=self._structured,
+                align_dims=mbrl.dynamics_drive_error,
             )
         msg = (
             f"Unsupported mbrl.dynamics_model={mbrl.dynamics_model!r} for "
@@ -605,15 +696,18 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
 
         An agent built only to score (``load_policy``) then changes nothing: an
         evaluator builds its env first, env setup compiles, and a late
-        ``mbrl.elementwise_3x3`` would refuse the agent. The env reward stays eager,
+        ``mbrl.elementwise_3x3`` would refuse the agent. The env owns the collection reward,
         so a board scores every arm with the same rounding. A training entrypoint
         applies the options before its env (``apply_compile_options``); here they
         then change nothing, or refuse a process that compiled without them.
         """
         mbrl = self.config.mbrl
         apply_compile_options(mbrl)
-        if mbrl.compile_eager:
-            self.task.compile_collection_reward()  # type: ignore[attr-defined]
+        if mbrl.compile and mbrl.log_split_gradients:
+            # The two diagnostic backwards retain the compiled rollout graph.
+            import torch._functorch.config as functorch_config
+
+            functorch_config.donated_buffer = False
 
     def _progress_summary_fields(self) -> tuple[tuple[str, str], ...]:
         return (
@@ -648,23 +742,23 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
                 policy.module.residual = on
 
     # ------------------------------------------------------------ schedule
-    def _lr_factor(self) -> float:
+    def _lr_factor(self, floor: float | None = None) -> float:
         mbrl = self.config.mbrl
-        p = min(1.0, self._iteration / max(1, mbrl.lr_cosine_iters))
-        return mbrl.lr_final_ratio + (1 - mbrl.lr_final_ratio) * 0.5 * (
-            1 + math.cos(math.pi * p)
-        )
+        start = mbrl.lr_cosine_start_iter
+        span = max(1, mbrl.lr_cosine_iters - start)
+        p = min(1.0, max(0, self._iteration - start) / span)
+        if floor is None:
+            floor = mbrl.lr_final_ratio
+        return floor + (1 - floor) * 0.5 * (1 + math.cos(math.pi * p))
 
     def _set_lrs(self) -> None:
-        f = self._lr_factor()
         mbrl = self.config.mbrl
+        shared = self._lr_factor()
+        actor = self._lr_factor(mbrl.actor_lr_final_ratio)
         actor_lr = mbrl.actor_lr * self._actor_lr.at(self._iteration)
-        for opt, base in (
-            (self.dynamics_optim, mbrl.dynamics_lr),
-            (self.actor_optim, actor_lr),
-            (self.critic_optim, mbrl.critic_lr),
-        ):
-            set_lr(opt, base * f)
+        set_lr(self.dynamics_optim, mbrl.dynamics_lr * shared)
+        set_lr(self.actor_optim, actor_lr * actor)
+        set_lr(self.critic_optim, mbrl.critic_lr * shared)
 
     # ------------------------------------------------------------ collection
     def _policy_features(self, rows: dict[str, Tensor]) -> Tensor:
@@ -697,16 +791,68 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
         rows, action = self._begin_collect_step(obs)
         return self._finish_collect_step(rows, action, self._isaac.step(action), stats)
 
+    def _collect_feat_fn(self):
+        fn = getattr(self, "_compiled_collect_feat", None)
+        if fn is None:
+            # Only collection is world-ordered. Random replay windows must
+            # continue to build features from their own rank and frame.
+            factory = getattr(self.task, "collection_obs_fn", None)
+            fn = factory() if factory else self.task.policy_obs_from_parts
+            if self.config.mbrl.compile_eager:
+                fn = torch.compile(fn, dynamic=False)
+            self._compiled_collect_feat = fn
+        return fn
+
+    def _collect_act_fn(self):
+        fn = getattr(self, "_compiled_collect_act", None)
+        if fn is None:
+            bf16 = self.config.mbrl.bf16
+
+            def _act(feat: Tensor) -> Tensor:
+                return self._act(self.actor, feat, bf16)
+
+            fn = (
+                torch.compile(_act, dynamic=False)
+                if self.config.mbrl.compile_eager
+                else _act
+            )
+            self._compiled_collect_act = fn
+        return fn
+
     @torch.no_grad()
     def _begin_collect_step(
         self, obs: dict[str, Any]
     ) -> tuple[dict[str, Tensor], Tensor]:
         """Choose the action for ``obs`` and record the row it is taken from."""
         mbrl = self.config.mbrl
-        rows = self.task.read_obs(obs[self.task.obs_group])
-        feat = self._policy_features(rows)
+        group = obs[self.task.obs_group]
+        rows = self.task.read_obs(group)
+        compiled_action = False
+        if (
+            mbrl.actor_source != "real"
+            and self._rebar is None
+            and getattr(self.task, "sensor_noise", False)
+            and "proprio_history" in group
+            and hasattr(self.task, "policy_obs_from_parts")
+        ):
+            # Reuse the env's persistent noisy proprio history (same path as
+            # deployed evaluation) instead of recomputing 10 frames eagerly.
+            prop_hist = group["proprio_history"].reshape(
+                rows["state"].shape[0], self.task.history, -1
+            )
+            feat = self._collect_feat_fn()(
+                prop_hist, rows["state"], rows["rank"], rows["frame"]
+            )
+            compiled_action = True
+        else:
+            feat = self._policy_features(rows)
         self._update_norm(self.actor.obs_norm, feat)
-        mean_action = self._act(self.actor, feat, mbrl.bf16)
+        if self.paired is not None:
+            self.paired.normalize()
+        if compiled_action:
+            mean_action = self._collect_act_fn()(feat)
+        else:
+            mean_action = self._act(self.actor, feat, mbrl.bf16)
         action = mean_action
         if mbrl.action_noise_std > 0:
             action = action + mbrl.action_noise_std * torch.randn_like(action)
@@ -964,7 +1110,7 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
             ):  # after the normalizers, which never see mirrored data
                 win = self.task.mirror_window(win, self._mirror_rows)  # type: ignore[attr-defined]
             errs, mask = self._dynamics_rollout(win, k, grad=True)
-            per = (errs / scale).square().mean(-1)  # (B, k)
+            per = _rollout_loss(errs / scale, mbrl.dynamics_huber_delta)
             loss = (per * mask).sum() / mask[:, 0].sum().clamp_min(1.0)
             loss = self._extra_dynamics_loss(loss, win, k, metrics)
             self.dynamics_optim.zero_grad(set_to_none=True)
@@ -1224,11 +1370,52 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
             else:
                 out = self._actor_rollout()
                 loss = -out["objective"].mean()
+                self._has_split_gradients = (
+                    mbrl.log_split_gradients
+                    and mbrl.actor_estimator == "pathwise"
+                    and not real_actor
+                    and "imm_objective" in out
+                    and "boot_objective" in out
+                )
+                if (
+                    self._has_split_gradients
+                    and self._iteration % max(1, mbrl.log_interval_iters) == 0
+                ):
+                    ap = list(self.actor.net.parameters())
+                    g_imm = torch.autograd.grad(
+                        -out["imm_objective"].mean(),
+                        ap,
+                        retain_graph=True,
+                        allow_unused=True,
+                    )
+                    g_boot = torch.autograd.grad(
+                        -out["boot_objective"].mean(),
+                        ap,
+                        retain_graph=True,
+                        allow_unused=True,
+                    )
+                    vi = torch.cat(
+                        [g.detach().reshape(-1) for g in g_imm if g is not None]
+                    )
+                    vb = torch.cat(
+                        [g.detach().reshape(-1) for g in g_boot if g is not None]
+                    )
+                    ni, nb = vi.norm(), vb.norm()
+                    metrics["actor/grad_imm_norm"].append(ni)
+                    metrics["actor/grad_boot_norm"].append(nb)
+                    metrics["actor/grad_boot_frac"].append(
+                        nb / (ni + nb).clamp_min(1e-12)
+                    )
+                    metrics["actor/grad_imm_boot_cos"].append(
+                        (vi * vb).sum() / (ni * nb).clamp_min(1e-12)
+                    )
                 loss.backward()
         finally:
             self.dynamics.requires_grad_(True)
             self.critic.requires_grad_(True)
         params = list(self.actor.net.parameters())
+        if self.paired is not None:
+            self.paired.gradients()
         gn = nn.utils.clip_grad_norm_(params, mbrl.actor_grad_clip_norm)
         if mbrl.actor_grad_clip_value > 0:
             nn.utils.clip_grad_value_(params, mbrl.actor_grad_clip_value)
@@ -1236,8 +1423,10 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
             self._step_if_finite(self.actor_optim, params, gn, "actor/nonfinite")
         elif torch.isfinite(gn):
             self.actor_optim.step()
-        if self.actor_avg is not None:
-            self.actor_avg.update()
+        if self.paired is not None:
+            self.paired.hidden()
+        for avg in self._averages():
+            avg.update()
         metrics["actor/objective"].append(
             out.get("J", out["objective"].detach()).mean()
         )
@@ -1282,30 +1471,34 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
     def _update_critic(self, out: dict[str, Tensor], metrics: dict[str, list]) -> None:
         mbrl = self.config.mbrl
         with torch.no_grad():
-            states = out["states"].detach()  # (B, H+1, S)
-            B, H1, S = states.shape
+            B, H1 = out["states"].shape[:2]
             H = H1 - 1
-            frames = out["frame0"].unsqueeze(1) + torch.arange(H1, device=self.device)
-            rank = out["rank"].unsqueeze(1).expand(B, H1)
-            ctx = out["ctx"].unsqueeze(1).expand(B, H1, out["ctx"].shape[-1])
-            cobs = self._critic_obs_fn()(
-                states.reshape(B * H1, S),
-                ctx.reshape(B * H1, -1),
-                rank.reshape(-1),
-                frames.reshape(-1),
-            )
+            cobs = self._critic_obs_seq(out)
             self._update_norm(self.critic.obs_norm, cobs)
-            values = self.critic(cobs, bf16=mbrl.bf16).reshape(B, H1)
+            # With a single critic the bootstrap and every fit epoch use
+            # identical statistics. Keep the normalized rows through both.
+            normalized = mbrl.bf16 and cobs.is_cuda
+            if normalized:
+                cobs = self.critic.bf16_fit_inputs(cobs)
+                bootstrap_net = self.critic.forward_normalized
+            else:
+                bootstrap_net = self.critic
+            values = bootstrap_net(cobs, bf16=mbrl.bf16).reshape(B, H1)
             notdone = (1 - out["dones"].detach()) * out["cont"].detach()
             targets = lambda_returns(
                 out["rewards"].detach(), values, notdone, mbrl.gamma, mbrl.gae_lambda
             )
             cobs = cobs.reshape(B, H1, -1)[:, :H].reshape(B * H, -1)
             targets = targets.reshape(-1)
-        self._fit_critic(cobs, targets, metrics)
+        self._fit_critic(cobs, targets, metrics, normalized=normalized)
 
     def _fit_critic(
-        self, cobs: Tensor, targets: Tensor, metrics: dict[str, list]
+        self,
+        cobs: Tensor,
+        targets: Tensor,
+        metrics: dict[str, list],
+        *,
+        normalized: bool = False,
     ) -> None:
         """``critic_epochs`` x ``critic_minibatches`` regression steps."""
         mbrl = self.config.mbrl
@@ -1313,13 +1506,35 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
         if n == 0:
             return
         mb = max(1, n // mbrl.critic_minibatches)
+        # Statistics stay fixed across epochs. Actor bootstraps still take
+        # the differentiable path from raw inputs.
+        if not normalized and mbrl.critic_epochs > 1 and mbrl.bf16 and cobs.is_cuda:
+            cobs = self.critic.bf16_fit_inputs(cobs)
+            normalized = True
+        predict = self.critic.forward_normalized if normalized else self.critic
+        compile_loss = normalized and mbrl.compile and cobs.is_cuda
+        histogram_loss = None
+        if isinstance(self.critic, HistogramCritic):
+            metrics["critic/hl_clipped"].append(
+                (targets.abs() > self.critic.limit).float().mean()
+            )
+            histogram_loss = self.critic.histogram_loss
+            if compile_loss:
+                if not hasattr(self, "_compiled_histogram_loss"):
+                    self._compiled_histogram_loss = torch.compile(
+                        histogram_loss, dynamic=False, fullgraph=True
+                    )
+                histogram_loss = self._compiled_histogram_loss
         losses = []
         for _ in range(mbrl.critic_epochs):
             perm = torch.randperm(n, device=self.device)
             for j in range(mbrl.critic_minibatches):
                 idx = perm[j * mb : (j + 1) * mb]
-                v = self.critic(cobs[idx], bf16=mbrl.bf16)
-                loss = (v - targets[idx]).square().mean()
+                if histogram_loss is not None:
+                    loss = histogram_loss(cobs, targets, idx, normalized, mbrl.bf16)
+                else:
+                    v = predict(cobs.index_select(0, idx), bf16=mbrl.bf16)
+                    loss = (v - targets[idx]).square().mean()
                 self.critic_optim.zero_grad(set_to_none=True)
                 loss.backward()
                 nn.utils.clip_grad_norm_(
@@ -1381,6 +1596,14 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
         """``mbrl.no_sync``: at a log row, the only host read of the device counts."""
         row.update(zip(DEVICE_COUNTS, self._device_counts.tolist(), strict=True))
         self._device_counts.zero_()
+        if row["imagine/risk_draws"]:
+            self.log.info(
+                "replay risk starts it=%d proposed_hits=%.0f inserts=%.0f starts=%.0f",
+                self._iteration,
+                row["imagine/risk_hits"],
+                row["imagine/risk_inserts"],
+                row["imagine/risk_draws"],
+            )
         if row["imagine/invalid_starts"] > 0:
             msg = (
                 f"mbrl.no_sync: {row['imagine/invalid_starts']:.0f} imagination starts since the last log row had fewer "
@@ -1427,6 +1650,7 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
                 t.context_dim,
                 self.device,
                 terminal_states=mbrl.fit_terminal_transitions,
+                host_mapped=mbrl.replay_host_mapped,
             )
             # Collection draws its sensor noise as a function of (seed, env,
             # replay row), so a real-window re-simulation sees the same noise.
@@ -1467,7 +1691,7 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
             return early or rp.steps >= rp.capacity
 
         def average_started() -> bool:
-            return self.actor_avg is None or self.actor_avg.updates > 0
+            return all(avg.updates > 0 for avg in self._averages())
 
         self._graphs = {
             "dynamics": GraphedUpdate(
@@ -1488,9 +1712,9 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
         }
 
     def _count_average_step(self) -> None:
-        """The captured policy average's step leaves its host counter behind."""
-        if self.actor_avg is not None:
-            self.actor_avg.updates += 1
+        """The captured policy averages' steps leave their host counters behind."""
+        for avg in self._averages():
+            avg.updates += 1
 
     def _run_update(
         self,
@@ -1502,10 +1726,51 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
         if self._graphs is None:
             update(metrics)
             return
-        for key, values in self._graphs[name]().items():
+        graph = self._graphs[name]
+        # Warmup reveals whether this rollout logs separate return and bootstrap
+        # gradients. Keep their periodic backwards out of capture and replay.
+        interval = self.config.mbrl.log_interval_iters
+        if (
+            name == "actor_critic"
+            and graph.calls >= graph.warmup
+            and self._has_split_gradients
+            and self.config.mbrl.log_split_gradients
+            and interval > 1
+            and self._iteration % interval == 0
+        ):
+            update(metrics)
+            return
+        for key, values in graph().items():
             metrics[key].extend(values.unbind(0))
 
+    def _imagination_horizon(self) -> int:
+        mbrl = self.config.mbrl
+        switch = getattr(mbrl, "short_horizon_iters", 0)
+        return 16 if switch and self._iteration < switch else mbrl.horizon
+
     def _prepare_updates(self) -> None:
+        switch = getattr(self.config.mbrl, "short_horizon_iters", 0)
+        if switch and self._iteration in (0, switch):
+            self.log.info(
+                "ramp step=%d actual_horizon=%d",
+                self._iteration,
+                self._imagination_horizon(),
+            )
+        if switch and self._iteration == switch and self._graphs is not None:
+            # Rebuild only the fixed-length actor rollout. The shared pool
+            # is safe because dynamics still runs first on every iteration.
+            old = self._graphs["actor_critic"]
+            if old.calls:
+                torch.cuda.synchronize()
+                self._graphs["actor_critic"] = GraphedUpdate(
+                    old.fn,
+                    old.ready,
+                    old.name,
+                    pool=old.pool,
+                    on_replay=old.on_replay,
+                    log=old.log,
+                    warmup=old.warmup,
+                )
         self._set_lrs()
         refresh = getattr(self.task, "refresh", None)
         if callable(refresh):
@@ -1777,6 +2042,16 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
         if self.actor_avg is not None:
             payload["policy_live_state_dict"] = self.policy.state_dict()
             payload["actor_ema_updates"] = self.actor_avg.updates
+        if self._extra_avgs:
+            # Before its first update an average holds stale normalizers, as in
+            # ``_deploys_average``: save the live actor.
+            payload["extra_policy_state_dicts"] = {
+                key: (policy if avg.updates > 0 else self.policy).state_dict()
+                for key, (avg, policy) in self._extra_avgs.items()
+            }
+            payload["extra_policy_updates"] = {
+                key: avg.updates for key, (avg, _) in self._extra_avgs.items()
+            }
         payload.update(self._actor_lr.state_dict())
         if run_metadata := getattr(self, "_run_metadata", None):
             payload["imitationlab"] = run_metadata
@@ -1805,8 +2080,9 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
         frames, directory = self._frames_processed, self._checkpoint_dir()
         payload = self._checkpoint_payload(frames)
         light = {key: payload[key] for key in LIGHT_CHECKPOINT_KEYS}
-        if "imitationlab" in payload:
-            light["imitationlab"] = payload["imitationlab"]
+        for key in ("imitationlab", "extra_policy_state_dicts", "extra_policy_updates"):
+            if key in payload:
+                light[key] = payload[key]
         writer.submit(cpu_snapshot(light), directory / f"policy_step_{frames}.pt")
         elapsed = self.train_elapsed_seconds()
         if full_checkpoint_due(
@@ -1877,8 +2153,8 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
             self.task.sensor_noise = bool(meta["sensor_noise"])
         # Checkpoints written before ``policy_meta["actor_residual"]`` output the action itself.
         self._set_residual(bool(meta.get("actor_residual", False)))
-        if self.actor_avg is not None:
-            self.actor_avg.updates = 0  # ``self.policy`` now holds what is deployed
+        for avg in self._averages():
+            avg.updates = 0  # ``self.policy`` now holds what is deployed
         self._inference_loaded = True
 
     def _build_inference_actor(self, shape: dict[str, Any]) -> None:
@@ -1895,6 +2171,7 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
         self.policy_net.actor = self.actor
         self.actor_avg = None
         self.policy_avg = None
+        self._extra_avgs = {}
         self._actor_meta = {
             k: v for k, v in shape.items() if (k, v) != ("actor_arch", "flat")
         }
@@ -1907,6 +2184,8 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
         required = ["dynamics_state_dict", "critic_state_dict", "optimizers"]
         if mbrl.actor_ema > 0:
             required += ["policy_live_state_dict", "actor_ema_updates"]
+        if self._extra_avgs:
+            required += ["extra_policy_state_dicts", "extra_policy_updates"]
         missing = [key for key in required if data.get(key) is None]
         if missing:
             msg = f"{path} has no {missing}: it cannot resume training. Use load_policy to score it."
@@ -1915,6 +2194,10 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
             msg = f"{path} holds no probe state (eprobe): it cannot resume mbrl.eprobe_share; resume it with the option off."
             raise ValueError(msg)
         saved = data.get("dynamics_config") or {}
+        if getattr(mbrl, "actor_parity", False) and not saved.get(
+            "actor_mirror_symmetry"
+        ):
+            raise ValueError("mbrl.actor_parity requires a paired training checkpoint.")
         for name, before_the_field in RESUME_MATCH.items():
             if saved.get(name, before_the_field) != getattr(mbrl, name):
                 msg = f"mbrl.{name}={getattr(mbrl, name)!r} must match the checkpoint's {saved.get(name, before_the_field)!r} to resume."
@@ -1926,6 +2209,12 @@ class ModelBasedLearner(AlgorithmRuntime[ModelBasedTrainerConfig]):
             self.actor_avg.updates = int(data["actor_ema_updates"])
         else:
             self.policy.load_state_dict(data["policy_state_dict"], strict=True)
+        if getattr(mbrl, "actor_parity", False):
+            assert self.paired is not None
+            self._parity.check_weights(self.paired)
+        for key, (avg, policy) in self._extra_avgs.items():
+            policy.load_state_dict(data["extra_policy_state_dicts"][key], strict=True)
+            avg.updates = int(data["extra_policy_updates"][key])
         self.dynamics.load_state_dict(data["dynamics_state_dict"])
         self.critic.load_state_dict(data["critic_state_dict"])
         for name, opt in (

@@ -19,12 +19,12 @@ from imitationlab.envs.isaaclab.task_model.g1_kinematics import (
     G1_TRACKED_BODY_NAMES,
 )
 from imitationlab.envs.isaaclab.task_model.quat import quat_mul
-from imitationlab.envs.isaaclab.tasks.mdp2.g1.bank import (
+from imitationlab.envs.isaaclab.tasks.locomotion.mdp.commands.bank import (
     load_g1_bank_data,
     load_g1_reference_library,
     resolve_excluded_ranks,
 )
-from imitationlab.envs.isaaclab.tasks.mdp2.g1.macro_sampler import (
+from imitationlab.envs.isaaclab.tasks.locomotion.mdp.commands.macro_sampler import (
     StandaloneG1MacroSampler,
     supports_standalone_sampling,
 )
@@ -372,7 +372,9 @@ def _rot6d(quat: torch.Tensor) -> torch.Tensor:
     return torch.stack(columns, -1).flatten(-2)
 
 
-@pytest.mark.parametrize("mode", ["robot", "expert_heading", "robot_pos_heading"])
+@pytest.mark.parametrize(
+    "mode", ["robot", "expert_heading", "robot_heading", "robot_pos_heading"]
+)
 def test_anchor_frames_of_stored_bodies(tmp_path: Path, mode: str) -> None:
     """Every pose is checked against quaternion algebra on the stored states."""
     generator = torch.Generator().manual_seed(1)
@@ -400,6 +402,9 @@ def test_anchor_frames_of_stored_bodies(tmp_path: Path, mode: str) -> None:
     )
     cfg.command_interface.reference.ee_body_names = bodies[1:]
     sampler = StandaloneG1MacroSampler(cfg)
+    assert sampler.expert_macro_anchor_mode() == (
+        "robot_pos_heading" if mode == "robot_heading" else mode
+    )
     hl = sampler.sample_expert_macro_transition_batch(16, 4)["hl"]
 
     now = hl["local_step"]
@@ -452,13 +457,13 @@ def test_split_is_the_seeded_permutation(manifest: Path) -> None:
 
 def test_sampling_needs_no_simulator_or_environment_code(manifest: Path) -> None:
     program = f"""
-import sys, types
-from pathlib import Path
+import sys
 
 BLOCKED = (
     "imitationlab.envs.isaaclab.envs.expert_data_plane",
     "imitationlab.envs.isaaclab.envs.imitation_rl_env",
-    "imitationlab.envs.isaaclab.tasks.manager_based",
+    "imitationlab.envs.isaaclab.tasks.locomotion.interface",
+    "imitationlab.envs.isaaclab.envs.mdp2",
 )
 
 class Block:
@@ -467,14 +472,7 @@ class Block:
             raise ImportError("blocked: " + name)
 
 sys.meta_path.insert(0, Block())
-# The task packages register simulator tasks on import; stand in bare packages.
-import imitationlab.envs.isaaclab as isaaclab_envs
-for name in ("tasks", "tasks.mdp2", "tasks.mdp2.g1"):
-    package = types.ModuleType("imitationlab.envs.isaaclab." + name)
-    package.__path__ = [str(Path(isaaclab_envs.__path__[0], *name.split(".")))]
-    sys.modules[package.__name__] = package
-
-from imitationlab.envs.isaaclab.tasks.mdp2.g1.macro_sampler import (
+from imitationlab.envs.isaaclab.tasks.locomotion.mdp.commands.macro_sampler import (
     StandaloneG1MacroSampler,
 )
 from types import SimpleNamespace as S

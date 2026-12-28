@@ -96,8 +96,7 @@ bank:
 BANK="$BANK" pixi run -e isaaclab smoke-g1
 ```
 
-Starting Isaac Sim, for conversion or training, requires accepting the NVIDIA
-Omniverse license; see [setup](docs/setup.md).
+For the standalone G1 SuperMimic training recipe, see [finishB](experiments/recipes/g1/README.md).
 
 Then train and evaluate a tracker:
 

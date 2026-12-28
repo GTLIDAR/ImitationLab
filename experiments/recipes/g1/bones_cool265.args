@@ -1,0 +1,11 @@
+# Apply after bones_fast.args and bones_short220.args.
+# Ease the actor from 0.0024 to 0.0009 over updates 600 to 1200.
+agent.mbrl.actor_lr=0.0009
+agent.mbrl.actor_lr_mult=2.6666666666666665
+agent.mbrl.actor_lr_decay_by=600
+agent.mbrl.actor_lr_decay_len=600
+# At the switch to H32, anneal to 0.00005 for the actor and 20% for the other optimizers.
+agent.mbrl.short_horizon_iters=2850
+agent.mbrl.lr_cosine_start_iter=2850
+agent.mbrl.lr_cosine_iters=4900
+agent.mbrl.actor_lr_final_ratio=0.05555555555555556

@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -44,9 +45,13 @@ def manifest(tmp_path_factory) -> str:
 
 
 def _cfg(manifest, num_envs=4, **fields):
-    from imitationlab.envs.isaaclab.tasks.mdp2.g1 import build_cfg
+    from imitationlab.envs.isaaclab.tasks.locomotion.config.g1.g1_env_cfg import (
+        ImitationG1EnvCfg,
+    )
 
-    cfg = build_cfg(manifest, num_envs, capture=True)
+    cfg = ImitationG1EnvCfg()
+    cfg.scene.num_envs = num_envs
+    cfg.data.manifest = manifest
     cfg.seed = 3
     for name, value in fields.items():
         assert hasattr(cfg, name), name
@@ -58,11 +63,11 @@ def _cfg(manifest, num_envs=4, **fields):
 def _env(cfg):
     import gymnasium as gym
 
-    import imitationlab.envs.isaaclab.tasks.manager_based.imitation.config.g1  # noqa: F401
+    import imitationlab.envs.isaaclab.tasks.locomotion.config.g1  # noqa: F401
 
     env = gym.make(TASK, cfg=cfg).unwrapped
     try:
-        yield env
+        yield env.imitation_interface
     finally:
         env.close()
 
@@ -88,7 +93,7 @@ def test_config_resolves_and_serializes(tmp_path, manifest):
     cfg = _cfg(manifest, library_env_window=64)
     cfg.resolve()
     assert cfg.capture and cfg.max_episode_length == 500
-    assert cfg.resolved_data is not None and cfg.task is None
+    assert cfg.resolved_data is not None and cfg.task.commands.reference is not None
     assert cfg.scene.robot.spawn.usd_path.endswith((".usd", ".usda"))
     dump_yaml(str(tmp_path / "env.yaml"), cfg)
     assert "step_mode: graph" in (tmp_path / "env.yaml").read_text()
@@ -101,8 +106,86 @@ def test_config_resolves_and_serializes(tmp_path, manifest):
             _cfg(manifest, **fields).resolve()
 
 
+def test_capture_follows_step_mode_and_encoder(manifest, frozen_encoder):
+    cfg = _cfg(manifest, capture=False)
+    cfg.resolve()
+    assert not cfg.capture
+    for mode in ("eager", "masked", "graph"):
+        cfg = _cfg(manifest, step_mode=mode)
+        cfg.resolve()
+        assert cfg.capture == (mode == "graph")
+    cfg = _cfg(manifest, step_mode="graph", skill_encoder_path=str(frozen_encoder))
+    cfg.resolve()
+    assert cfg.skill_encoder_sha256 and not cfg.capture
+
+
+def test_native_termination_logs_and_g1_metrics_are_step_snapshots(manifest):
+    """Supply the ending flags directly and run the native episode logger on CPU."""
+    from isaaclab_experimental import mdp2
+
+    from imitationlab.envs.isaaclab.contracts import REQUIRED_ENV_LOG_ENTRIES
+    from imitationlab.envs.isaaclab.envs.mdp2 import MDP2Env
+    from imitationlab.envs.isaaclab.tasks.locomotion.interface import G1Interface
+    from imitationlab.envs.isaaclab.tasks.locomotion.mdp.metrics import (
+        G1TrackingMetrics,
+    )
+
+    env = MDP2Env.__new__(MDP2Env)
+    interface = env.imitation_interface = G1Interface.__new__(G1Interface)
+    interface.env = env
+    env.cfg = _cfg(manifest)
+    env.scene = SimpleNamespace(num_envs=4)
+    env.sim = SimpleNamespace(device="cpu")
+    env.cfg.task = mdp2.TaskCfg(
+        terminations={
+            name: mdp2.Termination(
+                mdp2.Term(torch=lambda: torch.zeros(4, dtype=torch.bool)),
+                time_out=term.time_out,
+            )
+            for name, term in env.cfg.task.to_task_cfg().terminations.items()
+        }
+    )
+    schema = mdp2.SceneSchema(num_worlds=4, step_dt=env.step_dt, entities={})
+    builder = mdp2.MDPBuilder(schema)
+    builder.add_task(env.cfg.task)
+    env.mdp = builder.finalize(
+        device="cpu", backend="warp", diagnostics=True, final_observations=True
+    )
+    env.transition = env.mdp.transition()
+    env._episode_rewards = None
+    env._observations, env.extras = {}, {}
+    env._bind()
+    env.metrics = G1TrackingMetrics(4, "cpu", 10)
+    env._log_rewards = torch.zeros(len(env._reward_names))
+    env.metrics.log_metrics.fill_(12.0)
+    env._step_or_replay = lambda action: MDP2Env._after_evaluate(env)
+
+    def log(*reasons):
+        flags = env.transition.termination_terms.torch
+        flags.zero_()
+        for row, name in enumerate(reasons):
+            flags[row, env._termination_names.index(name)] = True
+        env.transition.done.torch.copy_(flags.any(dim=1))
+        return env.step(torch.empty(4, 0))[-1]["log"]
+
+    first = log("tracking_failed", "time_out", "reference_finished")
+    assert set(REQUIRED_ENV_LOG_ENTRIES) <= first.keys()
+    assert first["Episode_Termination/time_out"] == 0.25
+    assert first["Episode_Termination/reference_finished"] == 0.25
+    env.metrics.log_metrics.fill_(18.0)
+    second = log("tracking_failed", "tracking_failed")
+    # The third world's latest episode still ended at the clip boundary.
+    assert second["Episode_Termination/reference_finished"] == 0.25
+    assert second["Episode_Termination/time_out"] == 0
+    assert second["Episode_Termination/tracking_failed"] == 0.5
+    assert second["Metrics/reference/mpjpe_l_mm"] == 18
+    assert first["Episode_Termination/tracking_failed"] == 0.25
+    assert first["Metrics/reference/mpjpe_l_mm"] == 12
+
+
 @pytest.mark.gpu
-def test_observations_and_rewards_match_the_task_model(manifest):
+@pytest.mark.parametrize("custom_weights", [False, True])
+def test_observations_and_rewards_match_the_task_model(manifest, custom_weights):
     cfg = _cfg(
         manifest,
         pinned_reset=True,
@@ -110,6 +193,10 @@ def test_observations_and_rewards_match_the_task_model(manifest):
         reset_noise=False,
         observation_noise=False,
     )
+    if custom_weights:
+        cfg.task.rewards.action_rate.weight *= 0.5
+        cfg.task.rewards.root_ori.weight = 0.75
+        cfg.task.rewards.body_ang_vel = None
     with _env(cfg) as env:
         assert env.g1_library.num_trajectories == 3
         assert env.expert_trajectory_motion_names() == ("clip0", "clip1", "clip2")
@@ -125,7 +212,7 @@ def test_observations_and_rewards_match_the_task_model(manifest):
         _close(live[3], ref[3], atol=2e-3)
 
         previous = torch.zeros(4, 29, device=env.device)
-        history = env.g1_proprio.clone()
+        history = env.history.proprio.clone()
         for step in range(1, 5):
             action = _actions(env, step)
             obs, reward, terminated, truncated, extras = env.step(action)
@@ -149,17 +236,17 @@ def test_observations_and_rewards_match_the_task_model(manifest):
             previous = action
 
             proprio = mdp.proprio(state, action, context, rank, frame)
-            _close(env.g1_proprio[:, -1], proprio)
-            _close(env.g1_proprio[:, :-1], history[:, 1:])
-            history = env.g1_proprio.clone()
+            _close(env.history.proprio[:, -1], proprio)
+            _close(env.history.proprio[:, :-1], history[:, 1:])
+            history = env.history.proprio.clone()
             goal = library.goal(rank, frame, 10)
             _close(obs["policy"]["features"], torch.cat((history.flatten(1), goal), -1))
             critic = mdp.critic_features(state, context, rank, frame)
             _close(obs["critic"]["features"], torch.cat((critic, goal), -1))
             rows = env.g1_task.read_obs(obs["state"])
-            _close(rows["hist_states"], env.g1_states)
+            _close(rows["hist_states"], env.history.states)
             _close(rows["state"], state)
-            _close(rows["hist_actions"], env.g1_actions)
+            _close(rows["hist_actions"], env.history.actions)
             _close(rows["context"], context)
             assert torch.equal(rows["rank"], rank) and torch.equal(rows["frame"], frame)
             assert (
@@ -172,7 +259,7 @@ def test_observations_and_rewards_match_the_task_model(manifest):
             )[0]
             assert len(ids) == 29
             _close(
-                env.robot.data.joint_pos_target.torch[:, env._g1_joint_ids],
+                env.robot.data.joint_pos_target.torch[:, env.joint_ids],
                 env.g1_action_target(action),
             )
         assert env.is_captured and env.num_graphs == 1
@@ -207,7 +294,11 @@ def test_clip_end_publishes_the_old_episode_then_resets(manifest):
         assert after["frame"].tolist() == [last - 2] * 2
         assert after["episode_step"].tolist() == [0] * 2
         assert not after["hist_actions"].any()
-        _close(env.g1_proprio, env.g1_proprio[:, -1:].expand_as(env.g1_proprio), 0.0)
+        _close(
+            env.history.proprio,
+            env.history.proprio[:, -1:].expand_as(env.history.proprio),
+            0.0,
+        )
         # The ended episode is logged: the share per termination and the MPJPE.
         log = extras["log"]
         assert log["Episode_Termination/reference_finished"] == 1
@@ -230,6 +321,59 @@ def test_time_limit_truncates_on_its_own_step(manifest):
                 final = env.g1_task.read_obs(extras["final_obs"]["state"])
                 assert final["frame"].tolist() == [5] * 4
                 assert extras["log"]["Episode_Termination/time_out"] == 1
+
+
+@pytest.mark.gpu
+def test_shoulder_guard_only_changes_sampled_starts(manifest, tmp_path):
+    path = tmp_path / "manifest.json"
+    path.write_bytes(Path(manifest).read_bytes())
+    for source in Path(manifest).parent.glob("clip*.npz"):
+        with np.load(source) as data:
+            qpos = data["qpos"]
+        qpos[:, 22:24] = [-1.1, 0.9]
+        np.savez(tmp_path / source.name, qpos=qpos, fps=50)
+
+    cfg = _cfg(
+        str(path),
+        self_collision_enabled=True,
+        reset_shoulder_guard=True,
+        start_gap=0.01,
+        reset_noise=False,
+        observation_noise=False,
+        randomize_context=False,
+        episode_length_s=0.02,
+    )
+    with _env(cfg) as env:
+        obs, _ = env.reset()
+        library = env.g1_library
+        zeros = torch.zeros(env.num_envs, 29, device=env.device)
+        for _ in range(3):
+            rank, frame = env.g1_cursor()
+            state = env.g1_state()
+            ref = library.ref_state(rank, frame)
+            _close(ref[:, 28:30], state.new_tensor([[-1.1, 0.9]]).expand(len(rank), 2))
+            _close(
+                state[:, 28:30], state.new_tensor([[0.1, -0.1]]).expand(len(rank), 2)
+            )
+            _close(
+                env.robot.data.joint_pos_target.torch[:, env.joint_ids], state[:, 13:42]
+            )
+            _close(env.history.states, state[:, None].expand(-1, 10, -1))
+            mdp, context = env.g1_mdp, env.g1_context
+            history = mdp.proprio(state, zeros, context, rank, frame).repeat(1, 10)
+            goal = library.goal(rank, frame, 10)
+            _close(obs["policy"]["features"], torch.cat((history, goal), -1))
+            critic = mdp.critic_features(state, context, rank, frame)
+            _close(obs["critic"]["features"], torch.cat((critic, goal), -1))
+            obs, _, terminated, truncated, _ = env.step(zeros)
+            assert (terminated | truncated).all()
+        assert env.is_captured
+        # The same environment also serves explicit replay and pinned readouts.
+        env.reset_to_reference(rank.clone(), torch.ones_like(rank))
+        _close(env.g1_state()[:, 28:30], ref[:, 28:30])
+        env.set_pinned_selection([0], start_frame=1)
+        env.reset()
+        _close(env.g1_state()[:, 28:30], ref[:, 28:30])
 
 
 @pytest.mark.gpu
@@ -295,13 +439,13 @@ def test_startup_and_reset_randomization(manifest):
             state[:, :2] - env.g1_library.ref_state(rank, frame)[:, :2]
         ).std() > 0.01
         clean = env.g1_mdp.proprio(state, torch.zeros_like(first), context, rank, frame)
-        noise = (env.g1_proprio[:, -1] - clean).abs()
+        noise = (env.history.proprio[:, -1] - clean).abs()
         assert (noise <= env.g1_mdp.noise_width + 2e-5).all() and noise.max() > 0.01
 
         env.reset(seed=11)
-        seeded = env.g1_state(), env.g1_proprio.clone(), env.g1_cursor()[1].clone()
+        seeded = env.g1_state(), env.history.proprio.clone(), env.g1_cursor()[1].clone()
         env.reset(seed=11)
-        _close(env.g1_proprio, seeded[1], 1e-5)
+        _close(env.history.proprio, seeded[1], 1e-5)
         assert torch.equal(env.g1_cursor()[1], seeded[2])
 
 
@@ -399,7 +543,7 @@ def test_validation_surface(manifest):
         action = torch.linspace(-2, 2, 29, device=env.device).expand(4, -1).clone()
         env.g1_apply_action(action)
         _close(
-            env.robot.data.joint_pos_target.torch[:, env._g1_joint_ids],
+            env.robot.data.joint_pos_target.torch[:, env.joint_ids],
             env.g1_action_target(action),
             atol=1e-6,
         )
@@ -409,18 +553,20 @@ def test_validation_surface(manifest):
 
 @pytest.mark.gpu
 def test_forward_kinematics_bank_matches_the_body_table(manifest, monkeypatch):
-    import imitationlab.envs.isaaclab.tasks.mdp2.g1 as package
+    from imitationlab.envs.isaaclab.tasks.locomotion.mdp.commands import (
+        motion_reference as reference,
+    )
 
     records = {}
     for rows, fields in (
-        (package.MAX_BODY_TABLE_ROWS, {}),
+        (reference.MAX_BODY_TABLE_ROWS, {}),
         (0, {}),
-        (package.MAX_BODY_TABLE_ROWS, {"library_host_mapped": True}),
+        (reference.MAX_BODY_TABLE_ROWS, {"library_host_mapped": True}),
     ):
-        monkeypatch.setattr(package, "MAX_BODY_TABLE_ROWS", rows)
+        monkeypatch.setattr(reference, "MAX_BODY_TABLE_ROWS", rows)
         cfg = _cfg(manifest, pinned_reset=True, **fields)
         with _env(cfg) as env:
-            assert env._g1_ref.has_bodies == (rows > 0 and not fields)
+            assert env.reference.table.has_bodies == (rows > 0 and not fields)
             env.reset()
             values = []
             for step in range(6):
@@ -433,8 +579,8 @@ def test_forward_kinematics_bank_matches_the_body_table(manifest, monkeypatch):
             _close(actual, expected, atol=1e-3)
 
 
-@pytest.mark.gpu
-def test_frozen_encoder_command(manifest, tmp_path):
+@pytest.fixture
+def frozen_encoder(tmp_path):
     from imitationlab.encoders.diffsr.pretrain import HighLevelSkillDiffSRConfig
     from imitationlab.encoders.skill_encoder import build_skill_encoder
 
@@ -443,7 +589,7 @@ def test_frozen_encoder_command(manifest, tmp_path):
         z_dim=8,
         encoder_hidden_dims=(16,),
         encoder_window_mode="intermediate",
-        macro_anchor_mode="robot_pos_heading",
+        macro_anchor_mode="robot_heading",
         macro_frame_stride=1,
         source_anchor="current",
     )
@@ -464,7 +610,14 @@ def test_frozen_encoder_command(manifest, tmp_path):
         },
         path,
     )
-    cfg = _cfg(manifest, skill_encoder_path=str(path), observation_noise=False)
+    return path
+
+
+@pytest.mark.gpu
+def test_frozen_encoder_command(manifest, frozen_encoder):
+    cfg = _cfg(
+        manifest, skill_encoder_path=str(frozen_encoder), observation_noise=False
+    )
     with _env(cfg) as env:
         assert not cfg.capture and env.cfg.skill_encoder_sha256
         env.reset()
@@ -482,8 +635,8 @@ def test_frozen_encoder_command(manifest, tmp_path):
 @pytest.mark.gpu
 def test_real_clip_manifest():
     manifest = os.environ.get("IMITATIONLAB_G1_MANIFEST")
-    if not manifest or not Path(manifest).is_file():
-        pytest.skip("Set IMITATIONLAB_G1_MANIFEST to a 50 Hz LAFAN1 manifest")
+    if not manifest:
+        pytest.skip("Set IMITATIONLAB_G1_MANIFEST to a 50 Hz manifest or packed bank")
     with _env(_cfg(manifest, num_envs=16)) as env:
         obs, _ = env.reset()
         for step in range(20):
